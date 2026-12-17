@@ -46,6 +46,7 @@ class CameraStatus(StrEnum):
 
 END_REASON_INACTIVE = "inactive_timeout"
 END_REASON_MANUAL = "manual_stop"
+END_REASON_APP_EXIT = "app_exit"
 
 NOTIFY_EVENT_START = "event_start"
 NOTIFY_CAMERA_ERROR = "camera_error"
@@ -351,8 +352,13 @@ class EventEngine:
             ),
         ]
 
-    def stop(self, now: float | None = None) -> list[Action]:
-        """任何狀態 -> IDLE；事件進行中先以 manual_stop 結束。"""
+    def stop(
+        self,
+        now: float | None = None,
+        *,
+        end_reason: str = END_REASON_MANUAL,
+    ) -> list[Action]:
+        """任何狀態 -> IDLE；事件進行中先以指定原因結束（預設 manual_stop）。"""
         t = self._resolve_now(now)
         wall = self.clock.now()
         self._roll_day(wall)
@@ -368,7 +374,7 @@ class EventEngine:
                 self._finish_event(
                     self._event,
                     wall,
-                    END_REASON_MANUAL,
+                    end_reason,
                     SentinelState.IDLE,
                 )
             )

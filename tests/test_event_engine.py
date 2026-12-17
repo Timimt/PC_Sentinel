@@ -470,6 +470,20 @@ def test_manual_stop_ends_event_releases_camera_and_restores_power():
     assert engine.state is SentinelState.CAPTURING
 
 
+def test_app_exit_stop_uses_app_exit_end_reason():
+    clock = FakeClock()
+    engine = EventEngine(clock)
+    _, event = _start_first_event(engine, clock)
+    report_photo_ok(engine, clock)
+    clock.advance(2.0)
+    actions = engine.stop(end_reason="app_exit")
+    assert engine.state is SentinelState.IDLE
+    finished = actions_of(actions, FinishEvent)
+    assert len(finished) == 1
+    assert finished[0].end_reason == "app_exit"
+    assert finished[0].event_id == event.event_id
+
+
 def test_stop_from_armed_goes_idle_without_finishing_event():
     clock = FakeClock()
     engine = EventEngine(clock)

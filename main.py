@@ -1,0 +1,217 @@
+"""PC Sentinel 程式進入點：建立 Qt 應用、背景執行期、系統匣與控制面板。
+
+Phase 5 的範圍：
+    * 系統匣四狀態圖示、單擊延遲／雙擊、右鍵選單、通知節流。
+    * 控制面板、設定頁與結束程式確認。
+    * 單一實例、電源／鎖定、保存期限排程與開機常駐會在後續 Phase 接上。
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+
+from config import ConfigStore, photos_dir_warning_reasons
+from event_engine import SentinelState
+from runtime import SentinelRuntime
+from tray import TrayController, make_state_icon
+from ui_main import MainWindow
+from ui_settings import SettingsDialog
+
+logger = logging.getLogger("pc_sentinel")
+
+
+class RuntimeBridge(QObject):
+    """把背景執行緒的回呼轉成 Qt 訊號（AutoConnection 會排進主執行緒）。"""
+
+    state_changed = Signal(object)
+    data_changed = Signal()
+    notified = Signal(str, str)
+    error = Signal(str)
+
+
+def configure_logging(root_dir: Path) -> Path:
+    """設定 application.log（UTF-8）；不記錄視窗標題或按鍵內容。"""
+    log_dir = Path(root_dir) / "Logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "application.log"
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    logger.propagate = False
+    return log_path
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="PC Sentinel Windows 11 哨兵程式")
+    parser.add_argument(
+        "--background",
+        action="store_true",
+        help="只顯示系統匣圖示，不自動開啟控制面板",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv if argv is None else argv)
+    parser = build_argument_parser()
+    parsed, qt_arguments = parser.parse_known_args(arguments[1:])
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([arguments[0] if arguments else "pc_sentinel", *qt_arguments])
+    app.setApplicationName("PC Sentinel")
+    app.setQuitOnLastWindowClosed(False)
+
+    try:
+        config_store = ConfigStore()
+        config = config_store.load_or_create()
+    except Exception as exc:
+        QMessageBox.critical(
+            None,
+            "PC Sentinel 啟動失敗",
+            f"無法載入設定：{type(exc).__name__}: {exc}",
+        )
+        return 1
+
+    try:
+        configure_logging(config_store.root_dir)
+    except Exception:
+        # 即使不能寫 log 也盡量讓程式啟動；後續錯誤仍可從系統匣通知看到。
+        logging.basicConfig(level=logging.INFO)
+    logger.info("PC Sentinel 啟動（background=%s）", parsed.background)
+
+    bridge = RuntimeBridge()
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        on_state_changed=bridge.state_changed.emit,
+        on_data_changed=bridge.data_changed.emit,
+        on_notify=bridge.notified.emit,
+        on_error=bridge.error.emit,
+    )
+    runtime_started = False
+    try:
+        runtime.start()
+        runtime_started = True
+    except Exception as exc:
+        logger.exception("執行期啟動失敗")
+        QMessageBox.critical(
+            None,
+            "PC Sentinel 啟動失敗",
+            f"無法啟動背景服務：{type(exc).__name__}: {exc}",
+        )
+        return 1
+
+    try:
+        window = MainWindow(runtime)
+        app.setWindowIcon(make_state_icon(SentinelState.IDLE))
+        tray = TrayController(runtime)
+    except Exception as exc:
+        logger.exception("介面建立失敗")
+        QMessageBox.critical(
+            None,
+            "PC Sentinel 啟動失敗",
+            f"無法建立系統匣或控制面板：{type(exc).__name__}: {exc}",
+        )
+        try:
+            runtime.shutdown()
+        except Exception:
+            logger.exception("關閉執行期失敗")
+        return 1
+
+    shutting_down = {"started": False}
+
+    def handle_error(message: str) -> None:
+        logger.error("執行期錯誤：%s", message)
+        tray.notify("app_error", f"發生錯誤：{message}")
+
+    bridge.state_changed.connect(tray.update_state)
+    bridge.state_changed.connect(lambda _state: window.refresh())
+    bridge.data_changed.connect(window.refresh)
+    bridge.notified.connect(tray.notify)
+    bridge.error.connect(handle_error)
+
+    def open_settings() -> None:
+        dialog = SettingsDialog(
+            runtime.get_config(),
+            on_save=runtime.apply_config,
+            parent=window,
+            environ=os.environ,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            logger.info("設定已儲存")
+            window.refresh()
+
+    window.settings_requested.connect(open_settings)
+
+    def shutdown_runtime_once() -> None:
+        if shutting_down["started"]:
+            return
+        shutting_down["started"] = True
+        try:
+            runtime.shutdown()
+        except Exception:
+            logger.exception("關閉執行期失敗")
+
+    def request_quit() -> None:
+        if shutting_down["started"]:
+            return
+        if runtime.state is not SentinelState.IDLE:
+            answer = QMessageBox.question(
+                window if window.isVisible() else None,
+                "結束 PC Sentinel",
+                "哨兵目前仍在運作中。確定要結束程式嗎？\n"
+                "進行中的事件會以「程式結束」收尾。",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        tray.shutdown()
+        window.prepare_for_quit()
+        shutdown_runtime_once()
+        app.quit()
+
+    tray.quit_requested.connect(request_quit)
+    tray.open_panel_requested.connect(window.show_and_raise)
+    app.aboutToQuit.connect(shutdown_runtime_once)
+
+    if not parsed.background:
+        window.show_and_raise()
+
+    def show_startup_photos_warning() -> None:
+        try:
+            reasons = photos_dir_warning_reasons(runtime.get_config().photos_dir)
+        except Exception:
+            return
+        if not reasons:
+            return
+        QMessageBox.warning(
+            window if window.isVisible() else None,
+            "照片資料夾警告",
+            "\n".join(reasons) + "\n\n如需更換照片資料夾，請開啟控制面板的「設定」。",
+        )
+
+    QTimer.singleShot(0, show_startup_photos_warning)
+    try:
+        exit_code = app.exec()
+    finally:
+        tray.shutdown()
+        shutdown_runtime_once()
+        logger.info("PC Sentinel 結束")
+    return int(exit_code)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

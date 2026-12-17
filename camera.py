@@ -431,6 +431,21 @@ class CameraWorker:
     def is_alive(self) -> bool:
         return self._thread.is_alive()
 
+    def configure(
+        self,
+        *,
+        camera_index: int | None = None,
+        photos_root: str | Path | None = None,
+    ) -> None:
+        """套用新設定；下一次 OpenCamera 起生效，不影響目前進行中的 session。"""
+        with self._lock:
+            if camera_index is not None:
+                if camera_index not in DEFAULT_CAMERA_INDICES:
+                    raise ValueError("攝影機索引必須是 0 到 3")
+                self.camera_index = int(camera_index)
+            if photos_root is not None:
+                self.photos_root = Path(photos_root)
+
     def _report_error(self, message: str) -> None:
         if self._on_error is not None:
             try:
