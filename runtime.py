@@ -139,9 +139,23 @@ class Win32EventThread(threading.Thread):
         try:
             window.set_hotkey(text)
         except Exception as exc:
+            self._set_raw_hotkey_filter(None)
             self._on_error(
                 f"無法註冊全域快捷鍵（{text or '停用'}）："
                 f"{type(exc).__name__}: {exc}"
+            )
+            return
+        self._set_raw_hotkey_filter(text)
+
+    def _set_raw_hotkey_filter(self, text: str | None) -> None:
+        raw_window = self.window
+        if raw_window is None:
+            return
+        try:
+            raw_window.set_hotkey_filter(text)
+        except Exception as exc:
+            self._on_error(
+                f"設定快捷鍵輸入過濾失敗：{type(exc).__name__}: {exc}"
             )
 
     def set_hotkey(self, text: str) -> None:

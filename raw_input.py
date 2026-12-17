@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Callable
 
+from hotkey import Hotkey, parse_hotkey
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -223,6 +225,8 @@ user32.PostMessageW.argtypes = [
 user32.PostMessageW.restype = wintypes.BOOL
 user32.PostQuitMessage.argtypes = [ctypes.c_int]
 user32.PostQuitMessage.restype = None
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 
 user32.GetMessageW.argtypes = [
     ctypes.POINTER(wintypes.MSG),
@@ -297,10 +301,16 @@ def classify_mouse_input(
     return kinds
 
 
-def parse_raw_input(data: bytes | bytearray | memoryview) -> list[RawInputEvent]:
+def parse_raw_input(
+    data: bytes | bytearray | memoryview,
+    *,
+    suppress_key: Callable[[int, bool], bool] | None = None,
+) -> list[RawInputEvent]:
     """解析 GetRawInputData 取得的 RAWINPUT 位元組。
 
-    鍵盤只讀 Flags 的 RI_KEY_BREAK 位元；VKey 與 MakeCode 從未被存取。
+    鍵盤一般只讀 Flags 的 RI_KEY_BREAK 位元；只有在呼叫端提供
+    ``suppress_key`` 過濾器（用於排除已註冊的全域快捷鍵）時，才會把 VKey
+    短暫交給過濾器比較，不儲存也不回傳。MakeCode 從未被存取。
     """
     raw = bytes(data)
     header_size = ctypes.sizeof(RAWINPUTHEADER)
@@ -325,12 +335,66 @@ def parse_raw_input(data: bytes | bytearray | memoryview) -> list[RawInputEvent]
             return []
         keyboard = RAWKEYBOARD.from_buffer_copy(raw, header_size)
         flags = int(keyboard.Flags)
-        if flags & RI_KEY_BREAK:
+        is_break = bool(flags & RI_KEY_BREAK)
+        if suppress_key is not None and suppress_key(int(keyboard.VKey), is_break):
+            return []
+        if is_break:
             return []
         return [RawInputEvent(RawInputKind.KEY_DOWN)]
 
     # RIM_TYPEHID 或其他裝置不在規格範圍內。
     return []
+
+
+_MODIFIER_VKS = {
+    "Ctrl": (0x11, 0xA2, 0xA3),
+    "Alt": (0x12, 0xA4, 0xA5),
+    "Shift": (0x10, 0xA0, 0xA1),
+    "Win": (0x5B, 0x5C),
+}
+def _is_key_down(vk: int) -> bool:
+    return bool(int(user32.GetAsyncKeyState(vk)) & 0x8000)
+
+
+class RawHotkeyFilter:
+    """只排除已註冊全域快捷鍵本身的按鍵，不保存任何按鍵內容。
+
+    * 快捷鍵需要修飾鍵時，該修飾鍵的按下事件會被忽略（避免 Ctrl 單獨就先
+      觸發事件）。
+    * 主鍵只有在目前按下的修飾鍵組合與快捷鍵完全相同時才忽略；單獨按 D
+      或其他組合仍算有效操作。
+    * 修飾鍵狀態只用 GetAsyncKeyState 短暫查詢，不用來記錄或輸出。
+    """
+
+    def __init__(
+        self,
+        hotkey: Hotkey,
+        *,
+        is_down: Callable[[int], bool] | None = None,
+    ) -> None:
+        self.hotkey = hotkey
+        self._is_down = is_down or _is_key_down
+        self._required_modifier_vks = frozenset(
+            vk
+            for name in hotkey.modifiers
+            for vk in _MODIFIER_VKS[name]
+        )
+
+    def _pressed_modifiers(self) -> set[str]:
+        pressed: set[str] = set()
+        for name, vks in _MODIFIER_VKS.items():
+            if any(self._is_down(vk) for vk in vks):
+                pressed.add(name)
+        return pressed
+
+    def should_suppress(self, vkey: int, is_break: bool) -> bool:
+        if is_break:
+            return False
+        if vkey in self._required_modifier_vks:
+            return True
+        if vkey != self.hotkey.vk:
+            return False
+        return self._pressed_modifiers() == set(self.hotkey.modifiers)
 
 
 def get_registered_raw_input_devices() -> list[tuple[int, int, int, int]]:
@@ -408,12 +472,23 @@ class RawInputWindow:
         self._devices_registered = False
         self._wndproc = _WNDPROC(self._window_proc)
         # 不含內容的診斷計數（供 Phase 3 探測程式與後續診斷使用）。
+        self._hotkey_filter: RawHotkeyFilter | None = None
         self.message_counts: dict[int, int] = {}
         self.raw_events_emitted = 0
 
     @property
     def hwnd(self) -> int | None:
         return self._hwnd
+
+    def set_hotkey_filter(self, hotkey_text: str | None) -> None:
+        """必須在視窗所屬執行緒呼叫；設定要忽略的已註冊快捷鍵。"""
+        try:
+            hotkey = parse_hotkey(hotkey_text)
+        except ValueError:
+            hotkey = None
+        self._hotkey_filter = (
+            RawHotkeyFilter(hotkey) if hotkey is not None else None
+        )
 
     def diagnostics(self) -> dict[str, int]:
         """只回傳訊息與事件數量，供啟動診斷確認 WM_INPUT 是否有送達。"""
@@ -617,7 +692,15 @@ class RawInputWindow:
             )
             return
 
-        for event in parse_raw_input(buffer.raw[:copied]):
+        suppress_key = (
+            self._hotkey_filter.should_suppress
+            if self._hotkey_filter is not None
+            else None
+        )
+        for event in parse_raw_input(
+            buffer.raw[:copied],
+            suppress_key=suppress_key,
+        ):
             self.raw_events_emitted += 1
             try:
                 self._on_input(event)

@@ -189,7 +189,7 @@ def test_win32_event_thread_applies_hotkey_updates_and_disable():
     inbox: queue.Queue = queue.Queue()
     thread = Win32EventThread(
         inbox,
-        raw_enabled=False,
+        raw_enabled=True,
         hotkey="Ctrl+Alt+Shift+F9",
     )
     thread.start()
@@ -198,6 +198,10 @@ def test_win32_event_thread_applies_hotkey_updates_and_disable():
         assert thread.startup_error is None
         window = thread.power_window
         assert window is not None
+        raw_window = thread.window
+        assert raw_window is not None
+        assert raw_window._hotkey_filter is not None
+        assert raw_window._hotkey_filter.hotkey.canonical == "Ctrl+Alt+Shift+F9"
         hwnd = window.hwnd
         assert hwnd
         assert power_session.user32.PostMessageW(
@@ -210,6 +214,8 @@ def test_win32_event_thread_applies_hotkey_updates_and_disable():
 
         thread.set_hotkey("Ctrl+Alt+Shift+F8")
         time.sleep(0.3)
+        assert raw_window._hotkey_filter is not None
+        assert raw_window._hotkey_filter.hotkey.canonical == "Ctrl+Alt+Shift+F8"
         while not inbox.empty():
             inbox.get_nowait()
         assert power_session.user32.PostMessageW(
@@ -222,6 +228,7 @@ def test_win32_event_thread_applies_hotkey_updates_and_disable():
 
         thread.set_hotkey("")
         time.sleep(0.3)
+        assert raw_window._hotkey_filter is None
         while not inbox.empty():
             inbox.get_nowait()
         assert power_session.user32.PostMessageW(

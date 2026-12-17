@@ -192,7 +192,7 @@ class SettingsDialog(QDialog):
             hotkey_widget,
             "快捷鍵：單擊欄位後按下組合鍵，可在任何程式開啟／關閉哨兵；"
             "需含 Ctrl、Alt、Shift 或 Win（F1–F24 可單獨使用）。"
-            "按「清除」可停用（預設 Ctrl+Alt+S）。",
+            "按「清除」可停用（預設 Ctrl+Alt+S）；快捷鍵本身的按鍵不計入操作。",
         )
 
         self.autostart_check = QCheckBox("啟用", self)

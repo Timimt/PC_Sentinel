@@ -5,6 +5,7 @@ from dataclasses import fields
 
 import pytest
 
+from hotkey import parse_hotkey
 from raw_input import (
     MOUSE_BUTTON_DOWN_FLAGS,
     MOUSE_MOVE_ABSOLUTE,
@@ -28,7 +29,9 @@ from raw_input import (
     RIM_TYPEKEYBOARD,
     RIM_TYPEMOUSE,
     RawInputEvent,
+    RawHotkeyFilter,
     RawInputKind,
+    RawInputWindow,
     classify_mouse_input,
     parse_raw_input,
 )
@@ -173,6 +176,71 @@ def test_keyboard_only_key_down_and_vkey_is_not_exposed():
         parse_raw_input(_keyboard_packet(flags=RI_KEY_BREAK | 0x02, vkey=0x41))
         == []
     )
+
+
+def test_suppress_key_callback_drops_only_selected_key_down():
+    seen = []
+
+    def suppress(vkey: int, is_break: bool) -> bool:
+        seen.append((vkey, is_break))
+        return vkey == 0x44
+
+    assert parse_raw_input(
+        _keyboard_packet(vkey=0x44),
+        suppress_key=suppress,
+    ) == []
+    assert parse_raw_input(
+        _keyboard_packet(vkey=0x41),
+        suppress_key=suppress,
+    ) == [RawInputEvent(RawInputKind.KEY_DOWN)]
+    assert seen == [(0x44, False), (0x41, False)]
+    seen.clear()
+    assert parse_raw_input(
+        _keyboard_packet(flags=RI_KEY_BREAK, vkey=0x44),
+        suppress_key=suppress,
+    ) == []
+    assert seen == [(0x44, True)]
+    # 沒有過濾器時行為不變，按鍵內容也不會出現在 RawInputEvent。
+    assert parse_raw_input(_keyboard_packet(vkey=0x44)) == [
+        RawInputEvent(RawInputKind.KEY_DOWN)
+    ]
+
+
+def test_raw_hotkey_filter_suppresses_modifier_and_exact_hotkey_only():
+    pressed = {0x11}  # 左／右 Ctrl 的泛用 VK
+    hotkey = parse_hotkey("Ctrl+D")
+    assert hotkey is not None
+    key_filter = RawHotkeyFilter(hotkey, is_down=lambda vk: vk in pressed)
+    assert key_filter.should_suppress(0x11, False) is True
+    assert key_filter.should_suppress(0xA2, False) is True
+    assert key_filter.should_suppress(0x44, False) is True
+    assert key_filter.should_suppress(0x44, True) is False
+    assert key_filter.should_suppress(0x43, False) is False  # Ctrl+C 仍算操作
+
+    pressed.add(0x12)  # Ctrl+Alt+D 不是本快捷鍵，仍算操作
+    assert key_filter.should_suppress(0x44, False) is False
+    pressed.discard(0x12)
+    pressed.clear()
+    assert key_filter.should_suppress(0x44, False) is False  # 單獨 D 仍算操作
+
+
+def test_raw_hotkey_filter_for_function_key_without_modifiers():
+    hotkey = parse_hotkey("F8")
+    assert hotkey is not None
+    key_filter = RawHotkeyFilter(hotkey, is_down=lambda _vk: False)
+    assert key_filter.should_suppress(0x77, False) is True
+    assert key_filter.should_suppress(0x76, False) is False
+
+
+def test_raw_input_window_accepts_and_clears_hotkey_filter():
+    window = RawInputWindow(lambda _event: None)
+    window.set_hotkey_filter("Ctrl+D")
+    assert window._hotkey_filter is not None
+    assert window._hotkey_filter.hotkey.canonical == "Ctrl+D"
+    window.set_hotkey_filter("")
+    assert window._hotkey_filter is None
+    window.set_hotkey_filter("not a valid hotkey")
+    assert window._hotkey_filter is None
 
 
 def test_hid_unknown_and_truncated_packets_are_ignored():
