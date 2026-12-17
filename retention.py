@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -134,3 +134,125 @@ def cleanup_expired_photos(
             report.failed.append((photo_id, f"無法標記已刪除：{exc}"))
 
     return report
+
+
+def _delete_photo_rows(
+    storage: Storage,
+    *,
+    root_dir: str | Path,
+    photos_root: str | Path,
+    rows: list[dict],
+) -> CleanupReport:
+    """刪除指定照片資料列對應的檔案，並把 photos.deleted 設為 1。"""
+    report = CleanupReport()
+    root = Path(root_dir)
+    photos_path = Path(photos_root)
+    for row in rows:
+        report.examined += 1
+        photo_id = int(row["photo_id"])
+        file_path = row["file_path"]
+        full_path = root / file_path
+        if not is_path_within_photos_root(full_path, photos_path):
+            report.rejected.append((photo_id, str(file_path)))
+            continue
+        try:
+            removed = safe_delete_photo(full_path, photos_path)
+        except UnsafePhotoPathError:
+            report.rejected.append((photo_id, str(file_path)))
+            continue
+        except OSError as exc:
+            report.failed.append((photo_id, str(exc)))
+            continue
+        if removed:
+            report.removed_files += 1
+        else:
+            report.already_missing += 1
+        try:
+            if storage.mark_photo_deleted(photo_id):
+                report.marked_deleted += 1
+        except Exception as exc:
+            report.failed.append((photo_id, f"無法標記已刪除：{exc}"))
+    return report
+
+
+def _parse_target_date(local_date: date | str) -> date:
+    if isinstance(local_date, datetime):
+        return local_date.date()
+    if isinstance(local_date, date):
+        return local_date
+    return date.fromisoformat(str(local_date))
+
+
+def delete_photos_for_date(
+    storage: Storage,
+    *,
+    root_dir: str | Path,
+    photos_root: str | Path | None = None,
+    local_date: date | str,
+) -> CleanupReport:
+    """手動刪除某一天的照片（以 taken_at 的本地日期判斷），保留紀錄。"""
+    target_date = _parse_target_date(local_date)
+    root = Path(root_dir)
+    photos_path = Path(photos_root) if photos_root is not None else root / "Photos"
+    report = CleanupReport()
+    rows: list[dict] = []
+    for row in storage.list_photos(include_deleted=False):
+        try:
+            taken_at = parse_iso8601(row["taken_at"])
+        except (TypeError, ValueError) as exc:
+            report.failed.append(
+                (int(row["photo_id"]), f"拍攝時間格式錯誤：{exc}")
+            )
+            continue
+        if taken_at.date() == target_date:
+            rows.append(row)
+    partial = _delete_photo_rows(
+        storage,
+        root_dir=root,
+        photos_root=photos_path,
+        rows=rows,
+    )
+    report.examined += partial.examined
+    report.removed_files += partial.removed_files
+    report.already_missing += partial.already_missing
+    report.marked_deleted += partial.marked_deleted
+    report.rejected.extend(partial.rejected)
+    report.failed.extend(partial.failed)
+    return report
+
+
+def delete_all_photos(
+    storage: Storage,
+    *,
+    root_dir: str | Path,
+    photos_root: str | Path | None = None,
+) -> CleanupReport:
+    """手動刪除全部未標記刪除的照片檔，保留事件與活動紀錄。"""
+    root = Path(root_dir)
+    photos_path = Path(photos_root) if photos_root is not None else root / "Photos"
+    return _delete_photo_rows(
+        storage,
+        root_dir=root,
+        photos_root=photos_path,
+        rows=storage.list_photos(include_deleted=False),
+    )
+
+
+def count_active_photos_for_date(
+    storage: Storage,
+    local_date: date | str,
+) -> int:
+    """回傳某一天尚未刪除的照片數（不解讀檔案）。"""
+    target_date = _parse_target_date(local_date)
+    count = 0
+    for row in storage.list_photos(include_deleted=False):
+        try:
+            if parse_iso8601(row["taken_at"]).date() == target_date:
+                count += 1
+        except (TypeError, ValueError):
+            continue
+    return count
+
+
+def count_all_active_photos(storage: Storage) -> int:
+    return len(storage.list_photos(include_deleted=False))

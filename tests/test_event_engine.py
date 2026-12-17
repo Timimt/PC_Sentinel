@@ -6,11 +6,13 @@ import pytest
 
 from event_engine import (
     CreateEvent,
+    DISK_LOW_THRESHOLD_BYTES,
     EngineSettings,
     EventEngine,
     FinishEvent,
     InputKind,
     Notify,
+    NOTIFY_DISK_LOW,
     OpenCamera,
     PhotoResult,
     RecordPhoto,
@@ -482,6 +484,176 @@ def test_app_exit_stop_uses_app_exit_end_reason():
     assert len(finished) == 1
     assert finished[0].end_reason == "app_exit"
     assert finished[0].event_id == event.event_id
+
+
+def test_power_suspend_ends_active_event_with_sleep_then_resume_does_not_continue_it():
+    clock = FakeClock()
+    engine = EventEngine(clock)
+    _actions, event = _start_first_event(engine, clock)
+    report_photo_ok(engine, clock)
+    clock.advance(2.0)
+    end_before = clock.now()
+
+    actions = engine.handle_power_suspend()
+    assert engine.state is SentinelState.ARMED
+    assert engine.current_event is None
+    finished = actions_of(actions, FinishEvent)
+    assert len(finished) == 1
+    assert finished[0].event_id == event.event_id
+    assert finished[0].end_reason == "sleep"
+    assert finished[0].end_time == end_before
+    releases = actions_of(actions, ReleaseCamera)
+    assert releases and releases[0].reason == "sleep"
+    activities = actions_of(actions, WriteActivity)
+    assert any(
+        a.kind == "power_suspend" and a.event_id == event.event_id
+        for a in activities
+    )
+    assert actions_of(actions, SetPowerKeepAwake) == []
+
+    clock.advance(5.0)
+    resume_actions = engine.handle_power_resume()
+    assert engine.state is SentinelState.ARMED
+    assert engine.current_event is None
+    assert actions_of(resume_actions, OpenCamera) == []
+    assert actions_of(resume_actions, TakePhoto) == []
+    assert any(
+        a.kind == "power_resume" for a in actions_of(resume_actions, WriteActivity)
+    )
+    assert any(
+        a.enabled is True for a in actions_of(resume_actions, SetPowerKeepAwake)
+    )
+
+
+def test_power_suspend_while_armed_and_idle_logs_without_arming_idle():
+    clock = FakeClock()
+    engine = EventEngine(clock)
+    engine.arm()
+    clock.advance(3.0)
+    suspend_actions = engine.handle_power_suspend()
+    assert engine.state is SentinelState.ARMED
+    assert any(
+        a.kind == "power_suspend" and a.event_id is None
+        for a in actions_of(suspend_actions, WriteActivity)
+    )
+    resume_actions = engine.handle_power_resume()
+    assert engine.state is SentinelState.ARMED
+    assert any(
+        a.enabled is True for a in actions_of(resume_actions, SetPowerKeepAwake)
+    )
+
+    idle_engine = EventEngine(clock)
+    idle_actions = idle_engine.handle_power_resume()
+    assert idle_engine.state is SentinelState.IDLE
+    assert actions_of(idle_actions, SetPowerKeepAwake) == []
+    assert any(
+        a.kind == "power_resume" for a in actions_of(idle_actions, WriteActivity)
+    )
+
+
+def test_session_lock_and_unlock_log_activity_without_changing_state():
+    clock = FakeClock()
+    engine = EventEngine(clock)
+    engine.arm()
+    clock.advance(1.0)
+    locked = engine.handle_session_lock()
+    assert engine.state is SentinelState.ARMED
+    activities = actions_of(locked, WriteActivity)
+    assert len(activities) == 1
+    assert activities[0].kind == "session_lock"
+    assert activities[0].event_id is None
+
+    clock.advance(1.0)
+    start_actions = engine.handle_input(InputKind.KEY_DOWN)
+    assert engine.state is SentinelState.CAPTURING
+    event = engine.current_event
+    assert event is not None
+    assert CreateEvent in [type(action) for action in start_actions]
+    unlocked = engine.handle_session_unlock()
+    assert engine.state is SentinelState.CAPTURING
+    assert engine.current_event is not None
+    activities = actions_of(unlocked, WriteActivity)
+    assert len(activities) == 1
+    assert activities[0].kind == "session_unlock"
+    assert activities[0].event_id == event.event_id
+
+
+def test_disk_low_at_event_start_skips_photos_logs_notifies_and_recovers_next_event():
+    clock = FakeClock()
+    free_bytes = [DISK_LOW_THRESHOLD_BYTES - 1]
+    engine = EventEngine(clock, disk_free_provider=lambda: free_bytes[0])
+    engine.arm()
+    clock.advance(1.0)
+    actions = engine.handle_input(InputKind.KEY_DOWN)
+    assert engine.state is SentinelState.ERROR
+    event = engine.current_event
+    assert event is not None
+    assert event.photo_count == 0
+    assert actions_of(actions, CreateEvent)
+    assert actions_of(actions, OpenCamera) == []
+    assert actions_of(actions, TakePhoto) == []
+    notices = [a for a in actions if isinstance(a, Notify)]
+    assert len(notices) == 1
+    assert notices[0].kind == NOTIFY_DISK_LOW
+    disk_activity = [
+        a
+        for a in actions_of(actions, WriteActivity)
+        if a.kind == "disk_low"
+    ]
+    assert len(disk_activity) == 1
+    assert disk_activity[0].event_id == event.event_id
+
+    # 事件仍會記錄到無輸入逾時才結束，不會因磁碟不足就提前關閉。
+    clock.advance(30.0)
+    actions = engine.tick()
+    assert engine.state is SentinelState.ARMED
+    assert engine.current_event is None
+    assert actions_of(actions, FinishEvent)[0].end_reason == "inactive_timeout"
+
+    # 空間恢復後，下一個事件重新嘗試拍照。
+    free_bytes[0] = DISK_LOW_THRESHOLD_BYTES
+    clock.advance(1.0)
+    actions = engine.handle_input(InputKind.MOUSE_MOVE)
+    assert engine.state is SentinelState.CAPTURING
+    assert actions_of(actions, OpenCamera)
+    assert actions_of(actions, TakePhoto)
+    assert not any(
+        a.kind == "disk_low" for a in actions_of(actions, WriteActivity)
+    )
+
+
+def test_disk_low_before_scheduled_photo_stops_photos_and_releases_camera():
+    clock = FakeClock()
+    free_bytes = [DISK_LOW_THRESHOLD_BYTES]
+    engine = EventEngine(clock, disk_free_provider=lambda: free_bytes[0])
+    _actions, event = _start_first_event(engine, clock)
+    report_photo_ok(engine, clock)
+    assert engine.state is SentinelState.CAPTURING
+
+    free_bytes[0] = DISK_LOW_THRESHOLD_BYTES - 1
+    clock.advance(10.0)
+    actions = engine.tick()
+    assert engine.state is SentinelState.ERROR
+    assert engine.current_event is not None
+    assert engine.current_event.event_id == event.event_id
+    assert actions_of(actions, TakePhoto) == []
+    releases = actions_of(actions, ReleaseCamera)
+    assert len(releases) == 1
+    assert releases[0].reason == "disk_low"
+    notices = [a for a in actions if isinstance(a, Notify)]
+    assert [n.kind for n in notices] == [NOTIFY_DISK_LOW]
+    assert any(
+        a.kind == "disk_low" and a.event_id == event.event_id
+        for a in actions_of(actions, WriteActivity)
+    )
+
+    # 後續 tick 不會重複寫入或再送拍照請求。
+    clock.advance(0.5)
+    later = engine.tick()
+    assert actions_of(later, TakePhoto) == []
+    assert [
+        a.kind for a in actions_of(later, WriteActivity) if a.kind == "disk_low"
+    ] == []
 
 
 def test_stop_from_armed_goes_idle_without_finishing_event():

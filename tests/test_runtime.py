@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime, timedelta
 
 import numpy as np
 
+import power_session
 from config import ConfigStore
-from event_engine import InputKind, SentinelState
+from event_engine import (
+    DISK_LOW_THRESHOLD_BYTES,
+    MESSAGE_DISK_LOW,
+    NOTIFY_DISK_LOW,
+    InputKind,
+    SentinelState,
+)
 from runtime import SentinelRuntime
+from storage import Storage
+from tests.helpers import TAIPEI
 
 
 class SlowFakeCapture:
@@ -43,7 +53,7 @@ def _wait_until(predicate, timeout: float = 6.0) -> bool:
     return bool(predicate())
 
 
-def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path):
+def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path, monkeypatch):
     config_store = ConfigStore(tmp_path / "PC_Sentinel")
     config = config_store.defaults()
     states: list[SentinelState] = []
@@ -52,6 +62,12 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path):
     releases = []
     data_changes = []
     captures: list[SlowFakeCapture] = []
+    power_calls: list[bool] = []
+    monkeypatch.setattr(
+        power_session,
+        "set_keep_awake",
+        lambda enabled: power_calls.append(enabled) or 1,
+    )
 
     def capture_factory(index, backend):
         capture = SlowFakeCapture()
@@ -78,6 +94,7 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path):
         runtime.arm()
         assert _wait_until(lambda: runtime.state is SentinelState.ARMED)
         assert SentinelState.ARMED in states
+        assert _wait_until(lambda: power_calls == [True])
 
         runtime.inject_foreground(
             "chrome.exe",
@@ -129,6 +146,8 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path):
         runtime.stop()
         assert _wait_until(lambda: runtime.state is SentinelState.IDLE)
         assert _wait_until(lambda: len(releases) == 1)
+        assert _wait_until(lambda: len(power_calls) >= 2)
+        assert power_calls[-1] is False
         assert releases[0].event_id == event_id
         assert releases[0].reason == "manual_stop"
         assert releases[0].released is True
@@ -149,3 +168,199 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path):
         if thread.name.startswith("PC-Sentinel-") and thread.is_alive()
     ]
     assert remaining == []
+
+
+def test_runtime_startup_recovers_unfinished_events_and_notifies(tmp_path):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    database = config_store.root_dir / "Database" / "sentinel.db"
+    start = datetime(2026, 12, 17, 9, 0, 0, tzinfo=TAIPEI)
+    photo_time = start + timedelta(seconds=5)
+    bucket_time = start + timedelta(seconds=12)
+    with Storage(database) as storage:
+        storage.create_event("crash-1", start, "Photos/crash/Event_1")
+        storage.record_photo(
+            "crash-1",
+            photo_time,
+            "Photos/crash/Event_1/a.jpg",
+            False,
+            10,
+        )
+        storage.upsert_input_bucket(
+            bucket_time,
+            "crash-1",
+            key_down_count=2,
+            mouse_click_count=1,
+            mouse_move_count=3,
+        )
+        storage.create_event(
+            "crash-2",
+            start + timedelta(hours=1),
+            "Photos/crash/Event_2",
+        )
+
+    notifications: list[tuple[str, str]] = []
+    errors: list[str] = []
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        enable_win32=False,
+        on_notify=lambda kind, message: notifications.append((kind, message)),
+        on_error=errors.append,
+        disk_free_provider=lambda: DISK_LOW_THRESHOLD_BYTES * 10,
+    )
+    try:
+        runtime.start()
+        assert runtime.state is SentinelState.IDLE
+        events = {event["event_id"]: event for event in runtime.list_events()}
+        assert events["crash-1"]["end_reason"] == "crash_recovered"
+        assert events["crash-1"]["end_time"] is not None
+        assert datetime.fromisoformat(events["crash-1"]["end_time"]) == bucket_time
+        assert events["crash-2"]["end_reason"] == "crash_recovered"
+        assert datetime.fromisoformat(events["crash-2"]["end_time"]) == (
+            start + timedelta(hours=1)
+        )
+        storage = runtime._require_storage()
+        recovery = storage.list_activity(kind="startup_recovery")
+        assert {row["event_id"] for row in recovery} == {"crash-1", "crash-2"}
+        assert ("startup_recovery", "上次哨兵異常結束，已還原紀錄") in notifications
+        assert errors == []
+        # 啟動後仍為 IDLE，不會自動恢復哨兵或自動接續舊事件。
+        time.sleep(0.2)
+        assert runtime.state is SentinelState.IDLE
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_startup_disk_low_writes_activity_and_notifies(tmp_path):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    notifications: list[tuple[str, str]] = []
+    errors: list[str] = []
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        enable_win32=False,
+        on_notify=lambda kind, message: notifications.append((kind, message)),
+        on_error=errors.append,
+        disk_free_provider=lambda: 1024,
+    )
+    try:
+        runtime.start()
+        assert runtime.state is SentinelState.IDLE
+        activities = runtime._require_storage().list_activity(kind="disk_low")
+        assert len(activities) == 1
+        assert "啟動時" in activities[0]["detail"]
+        assert (NOTIFY_DISK_LOW, MESSAGE_DISK_LOW) in notifications
+        assert errors == []
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_startup_cleanup_deletes_expired_photos_and_keeps_event(tmp_path):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    database = config_store.root_dir / "Database" / "sentinel.db"
+    photos_root = config_store.root_dir / "Photos"
+    old_start = datetime.now().astimezone() - timedelta(days=101)
+    old_time = datetime.now().astimezone() - timedelta(days=100)
+    relative = "Photos/2026-09-01/Event_old/photo.jpg"
+    old_file = config_store.root_dir / relative
+    old_file.parent.mkdir(parents=True, exist_ok=True)
+    old_file.write_bytes(b"old-jpeg")
+    with Storage(database) as storage:
+        storage.create_event("old-event", old_start, "Photos/2026-09-01/Event_old")
+        storage.record_photo("old-event", old_time, relative, False, 8)
+
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        enable_win32=False,
+        disk_free_provider=lambda: DISK_LOW_THRESHOLD_BYTES * 10,
+    )
+    try:
+        runtime.start()
+        assert not old_file.exists()
+        storage = runtime._require_storage()
+        row = storage.list_photos(include_deleted=True)[0]
+        assert row["deleted"] == 1
+        assert runtime.list_photos("old-event") == []
+        assert runtime.list_events()[0]["event_id"] == "old-event"
+        assert photos_root.is_dir()
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_manual_delete_methods_and_counts(tmp_path):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    database = config_store.root_dir / "Database" / "sentinel.db"
+    when = datetime.now().astimezone()
+    relative = "Photos/today/Event_now/photo.jpg"
+    photo_file = config_store.root_dir / relative
+    photo_file.parent.mkdir(parents=True, exist_ok=True)
+    photo_file.write_bytes(b"jpeg")
+    with Storage(database) as storage:
+        storage.create_event("evt-now", when, "Photos/today/Event_now")
+        storage.record_photo("evt-now", when, relative, False, 4)
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        enable_win32=False,
+        disk_free_provider=lambda: DISK_LOW_THRESHOLD_BYTES * 10,
+    )
+    try:
+        runtime.start()
+        today = when.date()
+        assert runtime.count_active_photos_for_date(today) == 1
+        assert runtime.count_all_active_photos() == 1
+        report = runtime.delete_photos_for_date(today)
+        assert report.removed_files == 1
+        assert report.marked_deleted == 1
+        assert not photo_file.exists()
+        assert runtime.count_active_photos_for_date(today) == 0
+        assert runtime.count_all_active_photos() == 0
+        assert runtime.list_events()
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_system_event_inbox_wiring(tmp_path, monkeypatch):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    notifications: list[tuple[str, str]] = []
+    errors: list[str] = []
+    monkeypatch.setattr(power_session, "set_keep_awake", lambda _enabled: 1)
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        enable_win32=False,
+        on_notify=lambda kind, message: notifications.append((kind, message)),
+        on_error=errors.append,
+        disk_free_provider=lambda: DISK_LOW_THRESHOLD_BYTES * 10,
+    )
+    try:
+        runtime.start()
+        runtime.arm()
+        assert _wait_until(lambda: runtime.state is SentinelState.ARMED)
+        runtime._inbox.put(("session_lock", None))
+        assert _wait_until(
+            lambda: bool(runtime._require_storage().list_activity(kind="session_lock"))
+        )
+        runtime._inbox.put(("session_unlock", None))
+        assert _wait_until(
+            lambda: bool(runtime._require_storage().list_activity(kind="session_unlock"))
+        )
+        runtime._inbox.put(("power_suspend", None))
+        assert _wait_until(
+            lambda: bool(runtime._require_storage().list_activity(kind="power_suspend"))
+        )
+        assert runtime.state is SentinelState.ARMED
+        runtime._inbox.put(("power_resume", None))
+        assert _wait_until(
+            lambda: bool(runtime._require_storage().list_activity(kind="power_resume"))
+        )
+        assert runtime.state is SentinelState.ARMED
+        assert errors == []
+    finally:
+        runtime.shutdown()

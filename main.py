@@ -99,18 +99,6 @@ def main(argv: list[str] | None = None) -> int:
         on_notify=bridge.notified.emit,
         on_error=bridge.error.emit,
     )
-    runtime_started = False
-    try:
-        runtime.start()
-        runtime_started = True
-    except Exception as exc:
-        logger.exception("執行期啟動失敗")
-        QMessageBox.critical(
-            None,
-            "PC Sentinel 啟動失敗",
-            f"無法啟動背景服務：{type(exc).__name__}: {exc}",
-        )
-        return 1
 
     try:
         window = MainWindow(runtime)
@@ -186,6 +174,20 @@ def main(argv: list[str] | None = None) -> int:
     tray.quit_requested.connect(request_quit)
     tray.open_panel_requested.connect(window.show_and_raise)
     app.aboutToQuit.connect(shutdown_runtime_once)
+
+    # 先接好 Qt 訊號再啟動執行期，才知道啟動時發生的異常復原／磁碟不足通知。
+    try:
+        runtime.start()
+    except Exception as exc:
+        logger.exception("執行期啟動失敗")
+        tray.shutdown()
+        window.prepare_for_quit()
+        QMessageBox.critical(
+            None,
+            "PC Sentinel 啟動失敗",
+            f"無法啟動背景服務：{type(exc).__name__}: {exc}",
+        )
+        return 1
 
     if not parsed.background:
         window.show_and_raise()

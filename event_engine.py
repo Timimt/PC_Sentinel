@@ -11,7 +11,8 @@ Win32、OpenCV 或 Qt，也不直接讀寫資料庫。
     * IDLE：未開啟哨兵。
     * ARMED：已開啟，等待第一個有效輸入。
     * CAPTURING：事件進行中，依設定要求拍照。
-    * ERROR：事件進行中但攝影機失敗；仍會記錄活動，直到無輸入超時。
+    * ERROR：事件進行中但攝影機或系統（例如磁碟空間不足）失敗；
+      仍會記錄活動，直到無輸入超時。
 """
 
 from __future__ import annotations
@@ -47,10 +48,12 @@ class CameraStatus(StrEnum):
 END_REASON_INACTIVE = "inactive_timeout"
 END_REASON_MANUAL = "manual_stop"
 END_REASON_APP_EXIT = "app_exit"
+END_REASON_SLEEP = "sleep"
 
 NOTIFY_EVENT_START = "event_start"
 NOTIFY_CAMERA_ERROR = "camera_error"
 NOTIFY_DAILY_PHOTO_CAP = "daily_photo_cap"
+NOTIFY_DISK_LOW = "disk_low"
 
 MESSAGE_EVENT_START = "哨兵偵測到操作，正在拍攝"
 MESSAGE_CAMERA_ERROR = (
@@ -59,6 +62,9 @@ MESSAGE_CAMERA_ERROR = (
 )
 MESSAGE_DAILY_PHOTO_CAP = "已達每日照片上限，今日停止拍攝；活動紀錄仍會繼續。"
 DAILY_CAP_DETAIL = "已達每日照片上限，今日停止拍攝"
+MESSAGE_DISK_LOW = "磁碟可用空間低於 2 GB，已停止拍攝照片；活動紀錄仍會繼續。"
+DISK_LOW_DETAIL = "磁碟可用空間低於 2 GB，停止拍照"
+DISK_LOW_THRESHOLD_BYTES = 2 * 1024**3
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +247,7 @@ class _ActiveEvent:
     camera_open: bool = False
     in_retry_cycle: bool = False
     cap_announced: bool = False
+    disk_low_announced: bool = False
     bucket_index: int = 0
     key_down_count: int = 0
     mouse_click_count: int = 0
@@ -257,6 +264,7 @@ class EventEngine:
         *,
         daily_photo_count: int = 0,
         event_id_factory: Callable[[], str] | None = None,
+        disk_free_provider: Callable[[], int | None] | None = None,
     ) -> None:
         if daily_photo_count < 0:
             raise ValueError("每日照片計數不可為負數")
@@ -266,6 +274,7 @@ class EventEngine:
         self._event: _ActiveEvent | None = None
         self._armed_at: float | None = None
         self._event_id_factory = event_id_factory or (lambda: uuid.uuid4().hex)
+        self._disk_free_provider = disk_free_provider
         self._daily_date: date = clock.now().date()
         self._daily_count: int = int(daily_photo_count)
         self._last_foreground_key: object | None = None
@@ -395,6 +404,92 @@ class EventEngine:
         return actions
 
     # ------------------------------------------------------------------
+    # 系統事件：睡眠、喚醒、工作階段鎖定
+    # ------------------------------------------------------------------
+
+    def handle_power_suspend(self, now: float | None = None) -> list[Action]:
+        """PBT_APMSUSPEND：事件中斷（sleep）、釋放攝影機，寫 power_suspend。"""
+        wall = self.clock.now()
+        self._roll_day(wall)
+        actions: list[Action] = []
+        event = self._event
+        event_id = event.event_id if event is not None else None
+        if event is not None and self._state in (
+            SentinelState.CAPTURING,
+            SentinelState.ERROR,
+        ):
+            actions.extend(
+                self._finish_event(
+                    event,
+                    wall,
+                    END_REASON_SLEEP,
+                    SentinelState.ARMED,
+                )
+            )
+        actions.append(
+            WriteActivity(
+                event_id=event_id,
+                timestamp=wall,
+                kind="power_suspend",
+            )
+        )
+        return actions
+
+    def handle_power_resume(self, now: float | None = None) -> list[Action]:
+        """PBT_APMRESUMEAUTOMATIC：寫 power_resume；仍開啟則回 ARMED。"""
+        wall = self.clock.now()
+        self._roll_day(wall)
+        actions: list[Action] = []
+        event = self._event
+        if event is not None and self._state in (
+            SentinelState.CAPTURING,
+            SentinelState.ERROR,
+        ):
+            # 正常情況下 suspend 已結束事件；若漏接 suspend，也不自動續拍。
+            actions.extend(
+                self._finish_event(
+                    event,
+                    wall,
+                    END_REASON_SLEEP,
+                    SentinelState.ARMED,
+                )
+            )
+        elif self._state not in (SentinelState.IDLE, SentinelState.ARMED):
+            self._state = SentinelState.ARMED
+        actions.append(
+            WriteActivity(
+                event_id=None,
+                timestamp=wall,
+                kind="power_resume",
+            )
+        )
+        if self._state is SentinelState.ARMED:
+            actions.append(SetPowerKeepAwake(True))
+        return actions
+
+    def _session_activity(
+        self,
+        kind: str,
+        now: float | None = None,
+    ) -> list[Action]:
+        self._resolve_now(now)
+        wall = self.clock.now()
+        self._roll_day(wall)
+        return [
+            WriteActivity(
+                event_id=self._event.event_id if self._event is not None else None,
+                timestamp=wall,
+                kind=kind,
+            )
+        ]
+
+    def handle_session_lock(self, now: float | None = None) -> list[Action]:
+        return self._session_activity("session_lock", now)
+
+    def handle_session_unlock(self, now: float | None = None) -> list[Action]:
+        return self._session_activity("session_unlock", now)
+
+    # ------------------------------------------------------------------
     # 輸入與計時
     # ------------------------------------------------------------------
 
@@ -468,7 +563,16 @@ class EventEngine:
                 and event.retry_at is None
                 and event.next_photo_due is None
             ):
-                actions.extend(self._start_photo_cycle(event, t, "daily_reset"))
+                if self._disk_is_low():
+                    actions.extend(
+                        self._enter_disk_low(
+                            event, release_camera=event.camera_open
+                        )
+                    )
+                else:
+                    actions.extend(
+                        self._start_photo_cycle(event, t, "daily_reset")
+                    )
 
         if self._state is SentinelState.CAPTURING:
             actions.extend(self._maybe_request_scheduled_photo(event, t))
@@ -548,6 +652,9 @@ class EventEngine:
             # 今日額度已用完：仍建立事件與統計輸入，但不開啟攝影機。
             actions.extend(self._daily_cap_actions(event, wall, release_camera=False))
             return actions
+        if self._disk_is_low():
+            actions.extend(self._enter_disk_low(event, release_camera=False))
+            return actions
 
         if self.settings.notify_on_event_start:
             actions.append(Notify(NOTIFY_EVENT_START, MESSAGE_EVENT_START))
@@ -617,6 +724,8 @@ class EventEngine:
             return []
         if event.next_photo_due is None or t < event.next_photo_due:
             return []
+        if self._disk_is_low():
+            return self._enter_disk_low(event, release_camera=event.camera_open)
         return self._start_photo_cycle(event, t, "interval")
 
     def _maybe_retry_camera(
@@ -628,6 +737,8 @@ class EventEngine:
             return []
         if event.photo_in_flight:
             return []
+        if self._disk_is_low():
+            return self._enter_disk_low(event, release_camera=event.camera_open)
         return self._start_photo_cycle(event, t, "retry")
 
     def handle_photo_result(
@@ -753,6 +864,48 @@ class EventEngine:
             actions.append(
                 Notify(NOTIFY_DAILY_PHOTO_CAP, MESSAGE_DAILY_PHOTO_CAP)
             )
+        return actions
+
+    # ------------------------------------------------------------------
+    # 磁碟空間不足
+    # ------------------------------------------------------------------
+
+    def _disk_is_low(self) -> bool:
+        if self._disk_free_provider is None:
+            return False
+        try:
+            free_bytes = self._disk_free_provider()
+        except Exception:
+            return False
+        return free_bytes is not None and free_bytes < DISK_LOW_THRESHOLD_BYTES
+
+    def _enter_disk_low(
+        self,
+        event: _ActiveEvent,
+        *,
+        release_camera: bool,
+    ) -> list[Action]:
+        wall = self.clock.now()
+        actions: list[Action] = []
+        if release_camera and event.camera_open:
+            actions.append(ReleaseCamera(event.event_id, reason="disk_low"))
+            event.camera_open = False
+        event.photo_in_flight = False
+        event.retry_at = None
+        event.next_photo_due = None
+        event.in_retry_cycle = False
+        self._state = SentinelState.ERROR
+        if not event.disk_low_announced:
+            event.disk_low_announced = True
+            actions.append(
+                WriteActivity(
+                    event_id=event.event_id,
+                    timestamp=wall,
+                    kind="disk_low",
+                    detail=DISK_LOW_DETAIL,
+                )
+            )
+            actions.append(Notify(NOTIFY_DISK_LOW, MESSAGE_DISK_LOW))
         return actions
 
     # ------------------------------------------------------------------

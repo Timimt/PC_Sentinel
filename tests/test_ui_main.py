@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QMessageBox
 
 from event_engine import SentinelState
 from tests.ui_fakes import FakeBackend
@@ -273,3 +274,126 @@ def test_closing_window_only_hides_until_prepare_for_quit(qapp, tmp_path):
     window.prepare_for_quit()
     qapp.processEvents()
     assert window.isVisible() is False
+
+
+def test_confirm_deletion_requires_two_confirmation_dialogs(
+    qapp, tmp_path, monkeypatch
+):
+    window = MainWindow(_make_backend(tmp_path))
+    try:
+        calls = []
+        answers: dict[str, list] = {}
+
+        def fake_question(*_args, **_kwargs):
+            calls.append("question")
+            return answers["question"].pop(0)
+
+        def fake_warning(*_args, **_kwargs):
+            calls.append("warning")
+            return answers["warning"].pop(0)
+
+        monkeypatch.setattr(QMessageBox, "question", staticmethod(fake_question))
+        monkeypatch.setattr(QMessageBox, "warning", staticmethod(fake_warning))
+
+        answers = {
+            "question": [QMessageBox.StandardButton.Yes],
+            "warning": [QMessageBox.StandardButton.Yes],
+        }
+        assert window._confirm_deletion("刪除全部照片", "將刪除 3 張") is True
+        assert calls == ["question", "warning"]
+
+        calls.clear()
+        answers = {
+            "question": [QMessageBox.StandardButton.Yes],
+            "warning": [QMessageBox.StandardButton.No],
+        }
+        assert window._confirm_deletion("刪除全部照片", "將刪除 3 張") is False
+        assert calls == ["question", "warning"]
+
+        calls.clear()
+        answers = {
+            "question": [QMessageBox.StandardButton.No],
+            "warning": [],
+        }
+        assert window._confirm_deletion("刪除全部照片", "將刪除 3 張") is False
+        assert calls == ["question"]
+    finally:
+        window.prepare_for_quit()
+
+
+def test_delete_photos_for_selected_date_after_confirmation(
+    qapp, tmp_path, monkeypatch
+):
+    backend = _make_backend(tmp_path)
+    window = MainWindow(backend)
+    try:
+        window.refresh()
+        window.delete_date_edit.setDate(QDate(2026, 12, 17))
+        confirmations = []
+        window._confirm_deletion = (
+            lambda title, message: confirmations.append((title, message))
+            or True
+        )
+        infos = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "information",
+            staticmethod(lambda *_a, **_k: infos.append(_a[2]) or None),
+        )
+        assert backend.count_active_photos_for_date("2026-12-17") == 55
+        window.delete_day_button.click()
+        assert len(confirmations) == 1
+        title, message = confirmations[0]
+        assert title == "刪除某一天的照片"
+        assert "2026-12-17" in message
+        assert "55" in message
+        assert backend.count_active_photos_for_date("2026-12-17") == 0
+        assert infos and "已刪除 55 個照片檔案" in infos[0]
+    finally:
+        window.prepare_for_quit()
+
+
+def test_delete_all_photos_after_confirmation(qapp, tmp_path, monkeypatch):
+    backend = _make_backend(tmp_path)
+    window = MainWindow(backend)
+    try:
+        window.refresh()
+        confirmations = []
+        window._confirm_deletion = (
+            lambda title, message: confirmations.append((title, message))
+            or True
+        )
+        infos = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "information",
+            staticmethod(lambda *_a, **_k: infos.append(_a[2]) or None),
+        )
+        window.delete_all_button.click()
+        assert len(confirmations) == 1
+        title, message = confirmations[0]
+        assert title == "刪除全部照片"
+        assert "55" in message
+        assert backend.count_all_active_photos() == 0
+        assert infos and "已刪除 55 個照片檔案" in infos[0]
+    finally:
+        window.prepare_for_quit()
+
+
+def test_cancel_photo_deletion_keeps_photos(qapp, tmp_path, monkeypatch):
+    backend = _make_backend(tmp_path)
+    window = MainWindow(backend)
+    try:
+        window.refresh()
+        window._confirm_deletion = lambda _title, _message: False
+        called = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "information",
+            staticmethod(lambda *_a, **_k: called.append(True) or None),
+        )
+        window.delete_all_button.click()
+        assert backend.count_all_active_photos() == 55
+        assert called == []
+    finally:
+        window.prepare_for_quit()

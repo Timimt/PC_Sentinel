@@ -13,7 +13,9 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import shutil
 import threading
+from datetime import date
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -24,15 +26,18 @@ from camera import (
     CaptureFactory,
     event_folder_path,
 )
-from clock import Clock, SystemClock
+from clock import Clock, SystemClock, parse_iso8601, to_iso8601
 from config import AppConfig, ConfigStore
 from event_engine import (
     CreateEvent,
+    DISK_LOW_THRESHOLD_BYTES,
     END_REASON_APP_EXIT,
     EngineSettings,
     EventEngine,
     FinishEvent,
     InputKind,
+    MESSAGE_DISK_LOW,
+    NOTIFY_DISK_LOW,
     Notify,
     OpenCamera,
     PhotoResult,
@@ -46,11 +51,21 @@ from event_engine import (
     WriteInputBucket,
 )
 from foreground import ForegroundChange, ForegroundWatcher
+import power_session
+from power_session import PowerSessionWindow
 from raw_input import (
     RawInputEvent,
     RawInputKind,
     RawInputWindow,
     run_message_loop,
+)
+from retention import (
+    CleanupReport,
+    cleanup_expired_photos,
+    count_active_photos_for_date as _count_active_photos_for_date,
+    count_all_active_photos as _count_all_active_photos,
+    delete_all_photos as _delete_all_photos,
+    delete_photos_for_date as _delete_photos_for_date,
 )
 from storage import Storage
 
@@ -82,6 +97,7 @@ class Win32EventThread(threading.Thread):
         self.ready = threading.Event()
         self.startup_error: BaseException | None = None
         self.window: RawInputWindow | None = None
+        self.power_window: PowerSessionWindow | None = None
         self.watcher: ForegroundWatcher | None = None
 
     def _on_input(self, event: RawInputEvent) -> None:
@@ -93,11 +109,31 @@ class Win32EventThread(threading.Thread):
     def _on_error(self, message: str) -> None:
         self._inbox.put(("error", message))
 
+    def _on_power_suspend(self) -> None:
+        self._inbox.put(("power_suspend", None))
+
+    def _on_power_resume(self) -> None:
+        self._inbox.put(("power_resume", None))
+
+    def _on_session_lock(self) -> None:
+        self._inbox.put(("session_lock", None))
+
+    def _on_session_unlock(self) -> None:
+        self._inbox.put(("session_unlock", None))
+
     def run(self) -> None:
         try:
             if self._raw_enabled:
                 self.window = RawInputWindow(self._on_input, self._on_error)
                 self.window.create()
+            self.power_window = PowerSessionWindow(
+                on_suspend=self._on_power_suspend,
+                on_resume=self._on_power_resume,
+                on_lock=self._on_session_lock,
+                on_unlock=self._on_session_unlock,
+                on_error=self._on_error,
+            )
+            self.power_window.create()
             self.watcher = ForegroundWatcher(
                 self._on_foreground,
                 self._on_error,
@@ -123,13 +159,29 @@ class Win32EventThread(threading.Thread):
                 self.watcher.stop()
             except Exception as exc:
                 self._on_error(f"停止前景監聽失敗：{type(exc).__name__}: {exc}")
+        if self.power_window is not None:
+            try:
+                self.power_window.destroy()
+            except Exception as exc:
+                self._on_error(
+                    f"關閉電源／工作階段視窗失敗：{type(exc).__name__}: {exc}"
+                )
+            self.power_window = None
         if self.window is not None:
             try:
                 self.window.destroy()
             except Exception as exc:
                 self._on_error(f"關閉 Raw Input 視窗失敗：{type(exc).__name__}: {exc}")
+            self.window = None
 
     def request_close(self) -> None:
+        power_window = self.power_window
+        if power_window is not None:
+            try:
+                if power_window.request_close():
+                    return
+            except Exception:
+                pass
         window = self.window
         if window is not None:
             try:
@@ -155,6 +207,7 @@ class SentinelRuntime:
         on_notify: Callable[[str, str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         on_release_result: Callable[[CameraReleaseResult], None] | None = None,
+        disk_free_provider: Callable[[], int | None] | None = None,
     ) -> None:
         self.config_store = config_store
         self.root_dir = Path(config_store.root_dir)
@@ -167,6 +220,7 @@ class SentinelRuntime:
         self._on_notify = on_notify
         self._on_error = on_error
         self._on_release_result = on_release_result
+        self._disk_free_provider = disk_free_provider or self._default_disk_free_bytes
 
         self._config_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -181,6 +235,7 @@ class SentinelRuntime:
         self._win32_thread: Win32EventThread | None = None
         self._engine_thread: threading.Thread | None = None
         self._keep_awake = False
+        self._last_cleanup_date: date | None = None
 
     # ------------------------------------------------------------------
     # 生命週期
@@ -196,6 +251,10 @@ class SentinelRuntime:
                 self.root_dir / "Database" / "sentinel.db"
             )
             try:
+                self._last_cleanup_date = None
+                self._recover_unfinished_events_on_startup(self._storage)
+                self._run_retention_cleanup(config)
+                self._check_disk_on_startup()
                 self._camera_worker = CameraWorker(
                     root_dir=self.root_dir,
                     photos_root=Path(config.photos_dir),
@@ -228,6 +287,7 @@ class SentinelRuntime:
                 engine = EventEngine(
                     self.clock,
                     self._engine_settings(config),
+                    disk_free_provider=self._disk_free_provider,
                 )
                 today = self.clock.now().date()
                 engine.set_daily_photo_count(
@@ -247,7 +307,146 @@ class SentinelRuntime:
                 self._close_partial_resources()
                 raise
 
+    def _default_disk_free_bytes(self) -> int | None:
+        try:
+            path = self.photos_root
+            while not path.exists() and path != path.parent:
+                path = path.parent
+            return int(shutil.disk_usage(str(path)).free)
+        except OSError:
+            return None
+
+    def _recover_unfinished_events_on_startup(self, storage: Storage) -> int:
+        """把 end_time IS NULL 的事件標為 crash_recovered；不自動啟動哨兵。"""
+        unfinished = [
+            event
+            for event in storage.list_events()
+            if event.get("end_time") is None
+        ]
+        recovered = 0
+        now_wall = self.clock.now()
+        for event in unfinished:
+            event_id = str(event["event_id"])
+            candidates: list[Any] = []
+            for photo in storage.list_photos(
+                event_id=event_id,
+                include_deleted=True,
+            ):
+                try:
+                    candidates.append(parse_iso8601(photo["taken_at"]))
+                except (TypeError, ValueError):
+                    continue
+            for bucket in storage.list_input_buckets(event_id):
+                try:
+                    candidates.append(parse_iso8601(bucket["bucket_start"]))
+                except (TypeError, ValueError):
+                    continue
+            if candidates:
+                end_time = max(candidates)
+            else:
+                try:
+                    end_time = parse_iso8601(event.get("start_time"))
+                except (TypeError, ValueError):
+                    end_time = now_wall
+            storage.finish_event(
+                event_id,
+                end_time,
+                "crash_recovered",
+                int(event.get("photo_count") or 0),
+                int(event.get("photo_fail_count") or 0),
+                event.get("camera_status") or "unavailable",
+            )
+            storage.add_activity(
+                now_wall,
+                "startup_recovery",
+                event_id=event_id,
+                detail=(
+                    f"未結束事件已標記為 crash_recovered；"
+                    f"end_time={to_iso8601(end_time)}"
+                ),
+            )
+            recovered += 1
+        if recovered:
+            logger.warning("已復原 %s 個未結束事件（crash_recovered）", recovered)
+            self._fire(
+                self._on_notify,
+                "startup_recovery",
+                "上次哨兵異常結束，已還原紀錄",
+            )
+            self._emit_data_changed()
+        return recovered
+
+    def _run_retention_cleanup(self, config: AppConfig | None = None) -> None:
+        storage = self._storage
+        if storage is None:
+            return
+        cleanup_config = config or self.get_config()
+        try:
+            report = cleanup_expired_photos(
+                storage,
+                root_dir=self.root_dir,
+                photos_root=Path(cleanup_config.photos_dir),
+                clock=self.clock,
+                retention_days=cleanup_config.retention_days,
+            )
+        except Exception as exc:
+            self._report_error(
+                f"保存期限清理失敗：{type(exc).__name__}: {exc}"
+            )
+            self._last_cleanup_date = self.clock.now().date()
+            return
+        self._last_cleanup_date = self.clock.now().date()
+        if (
+            report.removed_files
+            or report.already_missing
+            or report.marked_deleted
+            or report.failed
+            or report.rejected
+        ):
+            logger.info(
+                "保存期限清理：examined=%s removed=%s already_missing=%s "
+                "marked_deleted=%s failed=%s rejected=%s",
+                report.examined,
+                report.removed_files,
+                report.already_missing,
+                report.marked_deleted,
+                len(report.failed),
+                len(report.rejected),
+            )
+        if report.removed_files or report.marked_deleted:
+            self._emit_data_changed()
+
+    def _maybe_daily_cleanup(self) -> None:
+        if self._storage is None:
+            return
+        today = self.clock.now().date()
+        if self._last_cleanup_date != today:
+            self._run_retention_cleanup()
+
+    def _check_disk_on_startup(self) -> None:
+        try:
+            free_bytes = self._disk_free_provider()
+        except Exception:
+            return
+        if free_bytes is None or free_bytes >= DISK_LOW_THRESHOLD_BYTES:
+            return
+        storage = self._storage
+        if storage is None:
+            return
+        storage.add_activity(
+            self.clock.now(),
+            "disk_low",
+            detail="啟動時磁碟可用空間低於 2 GB",
+        )
+        self._fire(self._on_notify, NOTIFY_DISK_LOW, MESSAGE_DISK_LOW)
+
     def _close_partial_resources(self) -> None:
+        if self._keep_awake:
+            try:
+                power_session.set_keep_awake(False)
+            except Exception:
+                pass
+            self._keep_awake = False
         if self._camera_worker is not None:
             try:
                 self._camera_worker.close(timeout=5.0)
@@ -277,6 +476,12 @@ class SentinelRuntime:
             engine_thread = self._engine_thread
             if engine_thread is not None:
                 engine_thread.join(timeout=timeout)
+            if self._keep_awake:
+                try:
+                    power_session.set_keep_awake(False)
+                except Exception:
+                    logger.exception("結束程式時重設電源狀態失敗")
+                self._keep_awake = False
             if self._camera_worker is not None:
                 try:
                     self._camera_worker.close(timeout=timeout)
@@ -379,6 +584,50 @@ class SentinelRuntime:
             kind="foreground_change",
         )
 
+    def count_active_photos_for_date(self, local_date: date | str) -> int:
+        return _count_active_photos_for_date(
+            self._require_storage(),
+            local_date,
+        )
+
+    def count_all_active_photos(self) -> int:
+        return _count_all_active_photos(self._require_storage())
+
+    def delete_photos_for_date(self, local_date: date | str) -> CleanupReport:
+        report = _delete_photos_for_date(
+            self._require_storage(),
+            root_dir=self.root_dir,
+            photos_root=self.photos_root,
+            local_date=local_date,
+        )
+        logger.info(
+            "手動刪除某日照片：examined=%s removed=%s marked=%s failed=%s",
+            report.examined,
+            report.removed_files,
+            report.marked_deleted,
+            len(report.failed),
+        )
+        if report.examined or report.failed or report.rejected:
+            self._emit_data_changed()
+        return report
+
+    def delete_all_photos(self) -> CleanupReport:
+        report = _delete_all_photos(
+            self._require_storage(),
+            root_dir=self.root_dir,
+            photos_root=self.photos_root,
+        )
+        logger.info(
+            "手動刪除全部照片：examined=%s removed=%s marked=%s failed=%s",
+            report.examined,
+            report.removed_files,
+            report.marked_deleted,
+            len(report.failed),
+        )
+        if report.examined or report.failed or report.rejected:
+            self._emit_data_changed()
+        return report
+
     # ------------------------------------------------------------------
     # 測試用注入點（不經過硬體）
     # ------------------------------------------------------------------
@@ -426,6 +675,7 @@ class SentinelRuntime:
         next_tick = self.clock.monotonic()
         try:
             while True:
+                self._maybe_daily_cleanup()
                 now = self.clock.monotonic()
                 if now >= next_tick:
                     self._dispatch_actions(engine.tick(now))
@@ -446,6 +696,13 @@ class SentinelRuntime:
             self._report_error(
                 f"引擎執行緒發生未預期錯誤：{type(exc).__name__}: {exc}"
             )
+        finally:
+            if self._keep_awake:
+                try:
+                    power_session.set_keep_awake(False)
+                except Exception:
+                    logger.exception("引擎執行緒結束時重設電源狀態失敗")
+                self._keep_awake = False
 
     def _shutdown_on_engine(self) -> None:
         engine = self._engine
@@ -475,6 +732,14 @@ class SentinelRuntime:
                 actions = engine.arm(now)
             elif tag == "stop":
                 actions = engine.stop(now)
+            elif tag == "power_suspend":
+                actions = engine.handle_power_suspend(now)
+            elif tag == "power_resume":
+                actions = engine.handle_power_resume(now)
+            elif tag == "session_lock":
+                actions = engine.handle_session_lock(now)
+            elif tag == "session_unlock":
+                actions = engine.handle_session_unlock(now)
             elif tag == "input":
                 actions = engine.handle_input(payload, now)
             elif tag == "raw_input":
@@ -521,6 +786,7 @@ class SentinelRuntime:
                 camera_index=config.camera_index,
                 photos_root=Path(config.photos_dir),
             )
+        self._run_retention_cleanup(config)
 
     def _relative_to_root(self, path: Path) -> str:
         try:
@@ -606,7 +872,7 @@ class SentinelRuntime:
         elif isinstance(action, Notify):
             self._fire(self._on_notify, action.kind, action.message)
         elif isinstance(action, SetPowerKeepAwake):
-            # Phase 6 會接上 SetThreadExecutionState；Phase 5 先記錄需求。
+            power_session.set_keep_awake(action.enabled)
             self._keep_awake = action.enabled
         else:
             logger.warning("未知的引擎動作：%s", type(action).__name__)

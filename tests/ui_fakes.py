@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from PySide6.QtCore import QObject, Signal
@@ -58,6 +60,76 @@ class FakeBackend:
         if path.is_absolute():
             return path
         return self.photos_root / path
+
+    @staticmethod
+    def _as_date(local_date: date | str) -> date:
+        if isinstance(local_date, datetime):
+            return local_date.date()
+        if isinstance(local_date, date):
+            return local_date
+        return date.fromisoformat(str(local_date))
+
+    def count_active_photos_for_date(self, local_date: date | str) -> int:
+        target = self._as_date(local_date)
+        count = 0
+        for rows in self.photos.values():
+            for row in rows:
+                if row.get("deleted"):
+                    continue
+                try:
+                    if datetime.fromisoformat(str(row["taken_at"])).date() == target:
+                        count += 1
+                except (KeyError, ValueError, TypeError):
+                    continue
+        return count
+
+    def count_all_active_photos(self) -> int:
+        return sum(
+            1
+            for rows in self.photos.values()
+            for row in rows
+            if not row.get("deleted")
+        )
+
+    def delete_photos_for_date(self, local_date: date | str) -> SimpleNamespace:
+        target = self._as_date(local_date)
+        examined = 0
+        for event_id, rows in list(self.photos.items()):
+            kept = []
+            for row in rows:
+                try:
+                    matches = (
+                        not row.get("deleted")
+                        and datetime.fromisoformat(str(row["taken_at"])).date()
+                        == target
+                    )
+                except (KeyError, ValueError, TypeError):
+                    matches = False
+                if matches:
+                    examined += 1
+                else:
+                    kept.append(row)
+            self.photos[event_id] = kept
+        return SimpleNamespace(
+            examined=examined,
+            removed_files=examined,
+            already_missing=0,
+            marked_deleted=examined,
+            failed=[],
+            rejected=[],
+        )
+
+    def delete_all_photos(self) -> SimpleNamespace:
+        examined = self.count_all_active_photos()
+        self.photos = {}
+        return SimpleNamespace(
+            examined=examined,
+            removed_files=examined,
+            already_missing=0,
+            marked_deleted=examined,
+            failed=[],
+            rejected=[],
+        )
 
 
 class FakeTrayIcon(QObject):

@@ -95,3 +95,27 @@
 - 「關閉」可回到控制面板；檔案遺失的縮圖顯示「檔案不存在」且不再開啟預覽。
 - 事件列表與前景列表的欄寬改為依實際字型計量，避免日期與程序名稱被省略。
 - 全套單元與整合測試：105 passed。
+
+## Phase 6：電源、鎖定、保存期限、每日上限與異常復原
+
+- 日期：2026-12-17（Asia/Taipei）
+- 以 Medium Integrity Python 實際啟動 Phase 6 新版，控制面板底部顯示「照片管理」列。
+- 使用者實機以 `Win+L` 鎖定／解鎖後，資料庫新增 2 筆 `session_lock` 與
+  2 筆 `session_unlock` 活動紀錄；期間沒有新增事件或照片。
+- 實機按下「刪除全部照片…」會先顯示「將刪除全部 4 張照片檔案。事件與活動紀錄會保留。」
+  的第一次確認；按「No」取消後，4 張照片仍全部保留。
+- 刪除某一天／全部照片皆為兩段式確認（`QMessageBox.question` 後再顯示
+  「最後確認」的 `QMessageBox.warning`）；單元測試涵蓋兩次都按 Yes、第二次按 No、
+  以及取消後不呼叫後端刪除。
+- 睡眠／喚醒：本次未實際讓機器進入睡眠；以真實的隱藏 top-level 視窗與訊息迴圈
+  接收 `WM_POWERBROADCAST`（`PBT_APMSUSPEND`／`PBT_APMRESUMEAUTOMATIC`）及
+  `WM_WTSSESSION_CHANGE`，並以引擎與 runtime 測試驗證 sleep 結束事件、喚醒後
+  回到 ARMED 且不自動續拍。實際關機／睡眠前的事件保存仍建議日後再手動確認一次。
+- 異常復原：以資料庫留下 `end_time IS NULL` 的事件測試；啟動時套用最後照片／
+  輸入統計區間時間、`end_reason=crash_recovered`、寫入 `startup_recovery`、
+  顯示「上次哨兵異常結束，已還原紀錄」，且啟動後保持 IDLE。
+- 磁碟空間：啟動時與每個拍照決策前檢查 2 GB 門檻；不足時停止拍照、寫入
+  `disk_low`、顯示通知；以注入低容量與容量恢復的測試驗證。
+- 保存期限清理：啟動時與每日第一次 tick 執行；逾期照片檔刪除並標記
+  `photos.deleted=1`，事件與活動紀錄保留。設定保留期限後也會立即重新清理。
+- 全套測試：124 passed；加上 `-W error` 亦為 124 passed。

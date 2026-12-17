@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QDate, QSignalBlocker, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
@@ -16,6 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QDateEdit,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -43,7 +44,7 @@ STATE_DISPLAY = {
     SentinelState.IDLE: "待命（未開啟）",
     SentinelState.ARMED: "已啟動（等待操作）",
     SentinelState.CAPTURING: "事件進行中（攝影機開啟）",
-    SentinelState.ERROR: "攝影機錯誤（事件仍記錄）",
+    SentinelState.ERROR: "系統或攝影機錯誤（事件仍記錄）",
 }
 
 CAMERA_STATUS_DISPLAY = {
@@ -245,6 +246,22 @@ class MainWindow(QMainWindow):
             self._on_event_selection_changed
         )
         left_layout.addWidget(self.events_table, 1)
+
+        photo_management = QHBoxLayout()
+        photo_management.addWidget(QLabel("照片管理：", left))
+        self.delete_date_edit = QDateEdit(QDate.currentDate(), left)
+        self.delete_date_edit.setCalendarPopup(True)
+        self.delete_date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.delete_date_edit.setToolTip("選擇要刪除照片的日期")
+        self.delete_day_button = QPushButton("刪除這一天…", left)
+        self.delete_day_button.clicked.connect(self._on_delete_day_clicked)
+        self.delete_all_button = QPushButton("刪除全部照片…", left)
+        self.delete_all_button.clicked.connect(self._on_delete_all_clicked)
+        photo_management.addWidget(self.delete_date_edit)
+        photo_management.addWidget(self.delete_day_button)
+        photo_management.addWidget(self.delete_all_button)
+        photo_management.addStretch(1)
+        left_layout.addLayout(photo_management)
         splitter.addWidget(left)
 
         right = QWidget(splitter)
@@ -354,6 +371,123 @@ class MainWindow(QMainWindow):
             self._backend.arm()
         else:
             self._backend.stop()
+        self.refresh()
+
+    # ------------------------------------------------------------------
+    # 照片管理：刪除某一天或全部照片（每次都要二次確認）
+    # ------------------------------------------------------------------
+
+    def _confirm_deletion(self, title: str, message: str) -> bool:
+        first = QMessageBox.question(
+            self,
+            title,
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if first != QMessageBox.StandardButton.Yes:
+            return False
+        second = QMessageBox.warning(
+            self,
+            f"{title}：最後確認",
+            "這是最後確認；照片檔案刪除後無法復原。\n\n" + message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return second == QMessageBox.StandardButton.Yes
+
+    def _describe_delete_report(self, report: Any) -> str:
+        removed = int(getattr(report, "removed_files", 0) or 0)
+        marked = int(getattr(report, "marked_deleted", 0) or 0)
+        failed = len(getattr(report, "failed", []) or [])
+        rejected = len(getattr(report, "rejected", []) or [])
+        text = (
+            f"已刪除 {removed} 個照片檔案，並標記 {marked} 筆照片紀錄為已刪除。\n"
+            "事件與活動紀錄已保留。"
+        )
+        if failed:
+            text += f"\n有 {failed} 張照片刪除失敗，請檢查檔案權限。"
+        if rejected:
+            text += f"\n有 {rejected} 張照片路徑不安全，已拒絕刪除。"
+        return text
+
+    def _on_delete_day_clicked(self, _checked: bool = False) -> None:
+        qdate = self.delete_date_edit.date()
+        target_date = date(qdate.year(), qdate.month(), qdate.day())
+        try:
+            count = int(self._backend.count_active_photos_for_date(target_date))
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "無法讀取照片數量",
+                f"{type(exc).__name__}: {exc}",
+            )
+            return
+        if count <= 0:
+            QMessageBox.information(
+                self,
+                "刪除某一天的照片",
+                f"{target_date.isoformat()} 沒有可刪除的照片。",
+            )
+            return
+        message = (
+            f"將刪除 {target_date.isoformat()} 的 {count} 張照片檔案。\n"
+            "事件與活動紀錄會保留。"
+        )
+        if not self._confirm_deletion("刪除某一天的照片", message):
+            return
+        try:
+            report = self._backend.delete_photos_for_date(target_date)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "照片刪除失敗",
+                f"{type(exc).__name__}: {exc}",
+            )
+            return
+        QMessageBox.information(
+            self,
+            "照片刪除完成",
+            self._describe_delete_report(report),
+        )
+        self.refresh()
+
+    def _on_delete_all_clicked(self, _checked: bool = False) -> None:
+        try:
+            count = int(self._backend.count_all_active_photos())
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "無法讀取照片數量",
+                f"{type(exc).__name__}: {exc}",
+            )
+            return
+        if count <= 0:
+            QMessageBox.information(
+                self,
+                "刪除全部照片",
+                "目前沒有可刪除的照片。",
+            )
+            return
+        message = (
+            f"將刪除全部 {count} 張照片檔案。\n事件與活動紀錄會保留。"
+        )
+        if not self._confirm_deletion("刪除全部照片", message):
+            return
+        try:
+            report = self._backend.delete_all_photos()
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                "照片刪除失敗",
+                f"{type(exc).__name__}: {exc}",
+            )
+            return
+        QMessageBox.information(
+            self,
+            "照片刪除完成",
+            self._describe_delete_report(report),
+        )
         self.refresh()
 
     # ------------------------------------------------------------------
