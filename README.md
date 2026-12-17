@@ -315,3 +315,8 @@ SQLite 使用 WAL 模式與單一寫入執行緒；時間以含時區的 ISO 860
 - 程式碼與 UI 使用繁體中文，程式識別字使用英文。
 - 設定、路徑與保留期限的驗證集中在 `config.py`；任何照片刪除都會先經過
   `retention.is_path_within_photos_root()` 檢查。
+- 若從 DSH 子程序測試常駐，`Start-Process`、`os.startfile()` 或直接執行 Python
+  仍可能繼承 DSH 的 kill-on-close Job Object，DSH 關閉時程式會一起結束。
+  正式使用請由 Windows 的 Startup 捷徑或桌面啟動；若必須從 DSH 驗證，請改用
+  Task Scheduler／WMI 建立獨立程序，再確認命令結束後程序仍在、父程序不是 DSH，
+  且不在該命令的 Job Object 中。

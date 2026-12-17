@@ -194,7 +194,9 @@
     日誌出現 `PC Sentinel 啟動（background=True）`，沒有錯誤對話框。
   - 第二個實例成功喚出控制面板；Startup 實例的目前快捷鍵是使用者設定的
     `Ctrl+D`，重複註冊探測得到 Windows 1409（已被註冊）確認有效。
-  - 此 Startup 啟動的實例不是由 DSH 背景工作管理，應可持續常駐。
+  - 當時誤判「此實例已脫離 DSH 管理」；實際上 `os.startfile()` 仍是從 DSH
+    工具子程序呼叫，啟動的實例仍留在 DSH 的 Job Object 內。此處只驗證了
+    Startup 捷徑能成功啟動，不能證明可獨立常駐，詳見下節。
 - 全套測試：153 passed；加上 `-W error` 亦為 153 passed。
 
 ## 修正：快捷鍵本身的按鍵不計入操作
@@ -218,3 +220,32 @@
 - 已透過更新後的 Startup 捷徑重新啟動（PID 10192）；`Ctrl+D` 重複註冊探測
   仍得到 Windows 1409，確認快捷鍵已註冊。實際按鍵行為待使用者下一次按快捷鍵確認。
 - 全套測試：157 passed；加上 `-W error` 亦為 157 passed。
+
+## 修正：關閉 DSH 後程式仍消失（啟動程序被工作物件綁住）
+
+- 日期：2026-12-17（Asia/Taipei）
+- 問題重現：23:12:52 DSH 桌面關閉更新（日誌出現
+  `Harness stopped for installer handoff`），23:13:06 重新啟動。PC Sentinel
+  的 `application.log` 最後一筆停在 22:43 的啟動與 22:45 的照片刪除；資料庫
+  `activity_log` 在 23:11:48 仍有 `sentinel_disarmed`，但重啟後已查無
+  `pythonw.exe main.py --background`，沒有正常結束訊息，也沒有 StorageError。
+- 根因：上一節的 `os.startfile()` 是從 DSH 工具子程序呼叫，啟動的實例仍在
+  DSH 子程序的 Job Object 內；命令用的 job 設有 `KILL_ON_JOB_CLOSE`，DSH
+  關閉時它就被一起終止。因此 Startup 捷徑的低完整性問題雖已修好，當時「已由
+  Startup 獨立啟動、不再受 DSH 管理」的推論並不成立。
+- 重新啟動方式：這次不從 DSH 命令直接呼叫 `Start-Process`／`os.startfile`，
+  而是用 WMI `Win32_Process.Create`（由 `WmiPrvSE.exe` 建立）執行
+  `pythonw.exe C:\Users\Timimt\PC_Sentinel\main.py --background`，工作目錄為
+  專案根目錄。
+- 實機驗證：
+  - 新實例 PID 33680，ParentProcessId 12980（`WmiPrvSE.exe`），SessionId 2；
+    `application.log` 出現 `PC Sentinel 啟動（background=True）`，並同步
+    Startup 捷徑。
+  - 啟動命令結束後新實例仍在執行，且不在該命令的 Job Object 程序清單中
+    （該 job 設有 `KILL_ON_JOB_CLOSE`）。以同樣方式建立並檢查的 WMI 探測程序
+    也不在命令 job 中，所屬 job 沒有 `KILL_ON_JOB_CLOSE`，父程序不是 DSH。
+  - `Ctrl+D` 重複註冊探測仍得到 Windows 1409（已被目前實例註冊）。
+- 教訓：在 DSH 底下用 `os.startfile()`／`Start-Process` 啟動常駐程式，只能
+  證明檔案／捷徑可啟動，不能證明它會活過 DSH 關閉。要驗證常駐，應由
+  Startup／Explorer 啟動，或以 Task Scheduler／WMI 建立獨立程序，再確認
+  父程序不是 DSH、且不在 DSH 的 kill-on-close job 中。
