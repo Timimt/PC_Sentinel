@@ -138,3 +138,14 @@
   相關建立／移除／強制更新與 PowerSessionWindow 自訂訊息已由測試涵蓋。
 - 尚未實際登出／重新登入 Windows；已確認 Startup 捷徑的目標、參數與工作資料夾。
 - 全套測試：135 passed；加上 `-W error` 亦為 135 passed。
+
+## Phase 8：README 與最終驗收
+
+- 新增專案 `README.md`：安裝、啟動、`--background`、單一實例、系統匣操作、
+  控制面板、所有設定、事件規則、隱私界線、系統行為、已知限制、資料位置、
+  專案結構、測試與開發備註。
+- `requirements.txt` 明確加入實際直接使用的 `numpy==2.5.5`。
+- 靜態掃描確認程式碼沒有 `socket`／`requests`／`urllib`／`http.client` 等網路
+  匯入；沒有將視窗標題或按鍵內容寫入 logger 的呼叫。
+- 全套測試：135 passed；加上 `-W error` 亦為 135 passed。
+- 最終主程式執行中，PID 23544；Startup 捷徑存在，狀態為待命。
