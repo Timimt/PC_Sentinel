@@ -64,6 +64,17 @@ cd C:\Users\Timimt\PC_Sentinel
 
 也可用 `pythonw.exe main.py` 啟動，不會顯示 console 視窗。
 
+若專案資料夾位於沙箱或低完整性工作區，`.venv\Scripts\python.exe`／`pythonw.exe`
+可能繼承 Low Mandatory Level，導致無法收 Raw Input 或寫入 `%LOCALAPPDATA%`。
+此時可改用系統 Python 直接執行 `main.py`（專案根目錄），例如：
+
+```powershell
+& "$env:LOCALAPPDATA\Python\pythoncore-3.14-64\python.exe" main.py
+```
+
+`main.py` 會在匯入 PySide6 前自動把專案 `.venv\Lib\site-packages` 加入
+`sys.path`，所以系統 Python 也能使用虛擬環境中的套件。
+
 ### 背景啟動
 
 ```powershell
@@ -71,7 +82,8 @@ cd C:\Users\Timimt\PC_Sentinel
 ```
 
 `--background` 只顯示系統匣圖示，不自動開啟控制面板；開機常駐捷徑就是使用這個
-參數。
+參數。以系統 Python 啟動時，Startup 捷徑會使用同一個系統 Python 的
+`pythonw.exe`；以專案 `.venv` 的 Python 啟動時則使用 `.venv\Scripts\pythonw.exe`。
 
 ### 單一實例
 
@@ -195,8 +207,9 @@ cd C:\Users\Timimt\PC_Sentinel
 - **全域快捷鍵**：在訊息執行緒的隱藏視窗以 `RegisterHotKey`／`WM_HOTKEY` 註冊；
   設定變更會張貼更新訊息，在訊息執行緒重新註冊或解除，不佔用前景焦點。
 - **開機常駐**：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\PC Sentinel.lnk`
-  指向專案 `.venv\Scripts\pythonw.exe`，參數為 `main.py --background`。
-  停用設定只會移除這個捷徑。
+  指向啟動 PC Sentinel 時所用 Python 解譯器同資料夾的 `pythonw.exe`
+  （系統 Python 或 `.venv` 皆可），參數為 `main.py --background`。
+  每次啟動或儲存設定時會重新同步，停用設定只會移除這個捷徑。
 
 ## 已知限制
 
@@ -212,6 +225,10 @@ cd C:\Users\Timimt\PC_Sentinel
 - 睡眠／喚醒的實際硬體睡眠尚未在本次實機測試中觸發；已以真實的 Win32 訊息視窗
   及引擎／runtime 測試驗證，實際斷電路徑由異常中斷復原與啟動測試涵蓋。
 - 開機常駐的捷徑內容已實機讀回驗證；尚未實際登出後重新登入 Windows 測試登入啟動。
+- 在低完整性工作區（例如 DSH 沙箱）中，`.venv\Scripts\pythonw.exe` 可能繼承
+  Low Mandatory Level，會造成 Startup 啟動失敗（無法開啟資料庫）；因此
+  `main.py` 會自行載入 `.venv\Lib\site-packages`，開機捷徑改用系統 Python 的
+  `pythonw.exe`。這不影響一般 Windows 桌面使用 `.venv` 啟動的情況。
 - 照片資料夾若設定到與程式資料不同磁碟機，目前以相對路徑儲存照片的設計不支援
   跨磁碟機；請使用同一磁碟機上的資料夾。
 - Windows 保留或已被其他程式佔用的快捷鍵組合可能無法註冊（例如牽涉系統保留鍵）；
@@ -264,7 +281,7 @@ SQLite 使用 WAL 模式與單一寫入執行緒；時間以含時區的 ISO 860
 .\.venv\Scripts\python.exe -W error -m pytest -q
 ```
 
-目前全套為 **152 passed**。測試全部使用假時鐘、假輸入、假攝影機與 Qt offscreen，
+目前全套為 **153 passed**。測試全部使用假時鐘、假輸入、假攝影機與 Qt offscreen，
 不會開啟硬體攝影機，也不會用模擬鍵盤／滑鼠觸發真實事件。涵蓋：
 
 - 時鐘、設定驗證、事件引擎完整狀態機。
@@ -276,6 +293,8 @@ SQLite 使用 WAL 模式與單一寫入執行緒；時間以含時區的 ISO 860
 - Startup 捷徑建立／移除（含實際 PowerShell `.lnk`）、單一實例 mutex 與喚回訊息。
 - 快捷鍵解析、設定頁快捷鍵欄位與驗證、RegisterHotKey 註冊／解除與 WM_HOTKEY
   接收、runtime 的 toggle_hotkey 切換與動態更新。
+- Startup 目標選擇（目前 Python 的 pythonw 優先）、以及以系統 Python 載入
+  `.venv` 套件的啟動方式。
 
 手動硬體探測需在已解鎖的一般 Windows 桌面執行，且 `camera_test.py` 會開啟攝影機；
 請先確認可以開啟攝影機再執行。實機測試結果與同意接受的解析度例外見

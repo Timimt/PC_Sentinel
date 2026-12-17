@@ -35,11 +35,30 @@ def test_startup_folder_uses_appdata_and_requires_it(tmp_path):
         startup_folder({})
 
 
-def test_default_pythonw_prefers_project_venv(tmp_path):
-    venv_pythonw = tmp_path / ".venv" / "Scripts" / "pythonw.exe"
+def test_default_pythonw_prefers_current_interpreter_sibling(tmp_path, monkeypatch):
+    current_exe = tmp_path / "current" / "python.exe"
+    sibling_pythonw = current_exe.with_name("pythonw.exe")
+    sibling_pythonw.parent.mkdir(parents=True)
+    current_exe.write_bytes(b"fake")
+    sibling_pythonw.write_bytes(b"fake")
+    monkeypatch.setattr(autostart.sys, "executable", str(current_exe))
+    project = tmp_path / "project"
+    venv_pythonw = project / ".venv" / "Scripts" / "pythonw.exe"
     venv_pythonw.parent.mkdir(parents=True)
     venv_pythonw.write_bytes(b"fake")
-    assert default_pythonw(tmp_path) == venv_pythonw
+    assert default_pythonw(project) == sibling_pythonw
+
+
+def test_default_pythonw_falls_back_to_project_venv(tmp_path, monkeypatch):
+    current_exe = tmp_path / "current" / "python.exe"
+    current_exe.parent.mkdir(parents=True)
+    current_exe.write_bytes(b"fake")
+    monkeypatch.setattr(autostart.sys, "executable", str(current_exe))
+    project = tmp_path / "project"
+    venv_pythonw = project / ".venv" / "Scripts" / "pythonw.exe"
+    venv_pythonw.parent.mkdir(parents=True)
+    venv_pythonw.write_bytes(b"fake")
+    assert default_pythonw(project) == venv_pythonw
 
 
 def test_build_shortcut_spec_targets_pythonw_with_background(tmp_path):

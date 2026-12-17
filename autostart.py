@@ -51,11 +51,11 @@ def startup_folder(environ: Mapping[str, str] | None = None) -> Path:
 
 
 def default_pythonw(project_root: Path | None = None) -> Path:
-    """優先使用專案的 .venv pythonw.exe，才能載入 PySide6／OpenCV／numpy。"""
+    """優先使用目前 Python 同資料夾的 pythonw.exe，其次才用專案 .venv。"""
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
     candidates = [
-        root / ".venv" / "Scripts" / "pythonw.exe",
         Path(sys.executable).with_name("pythonw.exe"),
+        root / ".venv" / "Scripts" / "pythonw.exe",
         Path(sys.executable),
     ]
     for candidate in candidates:

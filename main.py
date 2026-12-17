@@ -8,6 +8,13 @@ import os
 import sys
 from pathlib import Path
 
+# 以系統 Python 啟動時（例如 Startup 捷徑），仍可載入專案虛擬環境的套件。
+# 這也讓捷徑可以使用不位於工作區低完整性標籤下的 pythonw.exe。
+_PROJECT_ROOT = Path(__file__).resolve().parent
+_VENV_SITE_PACKAGES = _PROJECT_ROOT / ".venv" / "Lib" / "site-packages"
+if _VENV_SITE_PACKAGES.is_dir() and str(_VENV_SITE_PACKAGES) not in sys.path:
+    sys.path.insert(0, str(_VENV_SITE_PACKAGES))
+
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
@@ -253,7 +260,10 @@ def _run_application(
     QTimer.singleShot(0, show_startup_photos_warning)
     QTimer.singleShot(
         0,
-        lambda: sync_autostart_setting(runtime.get_config().autostart),
+        lambda: sync_autostart_setting(
+            runtime.get_config().autostart,
+            force=True,
+        ),
     )
     try:
         exit_code = app.exec()

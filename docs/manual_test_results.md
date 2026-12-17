@@ -128,6 +128,7 @@
   已建立（只寫入使用者 Startup 資料夾，沒有修改登錄檔）。
 - 以 PowerShell 讀回實際捷徑內容：
   - TargetPath：`C:\Users\Timimt\PC_Sentinel\.venv\Scripts\pythonw.exe`
+    （當時；後續修正為系統 Python 的 pythonw.exe，見「修正：Startup 啟動層級」）
   - Arguments：`"C:\Users\Timimt\PC_Sentinel\main.py" --background`
   - WorkingDirectory：`C:\Users\Timimt\PC_Sentinel`
   - WindowStyle：7（最小化；pythonw 本身不會顯示 console 視窗）
@@ -165,3 +166,33 @@
   訊息確實走過「待命 → 已啟動 → 待命」路徑，且沒有開啟攝影機或新增事件。
 - 尚未由使用者實際按一次硬體組合鍵；OS 註冊與 WM_HOTKEY 路徑已實機確認。
 - 全套測試：152 passed；加上 `-W error` 亦為 152 passed。
+
+## 修正：Startup 啟動層級與程式消失
+
+- 日期：2026-12-17（Asia/Taipei）
+- 21:17 後程式消失。`application.log` 沒有正常結束訊息，資料庫沒有未結束
+  事件，也沒有新增錯誤；先前由 DSH 背景工作啟動的程序推測在環境輪替時被回收。
+- 嘗試透過 Startup 捷徑重新啟動時出現「PC Sentinel 啟動失敗：StorageError:
+  無法初始化資料庫：unable to open database file」。
+- 原因：工作區內的 `.venv\Scripts\pythonw.exe` 與 `main.py` 帶有
+  `Mandatory Label\Low Mandatory Level`；從 Startup 啟動的 pythonw 因此以低完整性
+  執行，無法寫入 `%LOCALAPPDATA%` 的資料庫與日誌。這說明先前只讀回捷徑內容，
+  還沒有真正用該捷徑啟動過。
+- 修正：
+  - `main.py` 在匯入 PySide6 前自動把專案 `.venv\Lib\site-packages` 加入
+    `sys.path`，讓系統 Python 可以載入套件。
+  - `autostart.default_pythonw()` 改為優先使用**目前 Python 同資料夾的
+    `pythonw.exe`**，其次才用專案 `.venv`。
+  - 啟動時的 Startup 同步改為 `force=True`，會把既有捷徑更新成目前執行方式。
+  - README 已更新低完整性環境的啟動方式與 Startup 目標說明。
+- 實機驗證：
+  - 系統 Python（不設 `PYTHONPATH`）執行 `main.py` 成功，日誌出現啟動訊息，
+    Startup 捷徑 TargetPath 更新為
+    `C:\Users\Timimt\AppData\Local\Python\pythoncore-3.14-64\pythonw.exe`。
+  - 結束該背景工作後，以系統 Python 的 `os.startfile()` 實際執行更新後的
+    Startup 捷徑；`pythonw.exe`（PID 36072）成功以 `--background` 啟動，
+    日誌出現 `PC Sentinel 啟動（background=True）`，沒有錯誤對話框。
+  - 第二個實例成功喚出控制面板；Startup 實例的目前快捷鍵是使用者設定的
+    `Ctrl+D`，重複註冊探測得到 Windows 1409（已被註冊）確認有效。
+  - 此 Startup 啟動的實例不是由 DSH 背景工作管理，應可持續常駐。
+- 全套測試：153 passed；加上 `-W error` 亦為 153 passed。
