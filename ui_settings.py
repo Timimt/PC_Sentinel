@@ -6,6 +6,7 @@ import os
 from typing import Any, Callable, Mapping, Sequence
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
+    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -31,6 +33,7 @@ from config import (
     AppConfig,
     photos_dir_warning_reasons,
 )
+from hotkey import normalize_hotkey
 
 
 class SettingsDialog(QDialog):
@@ -166,6 +169,32 @@ class SettingsDialog(QDialog):
             "偵測到操作、第一張照片拍攝前顯示系統匣通知（預設開啟）。",
         )
 
+        hotkey_widget = QWidget(self)
+        hotkey_layout = QHBoxLayout(hotkey_widget)
+        hotkey_layout.setContentsMargins(0, 0, 0, 0)
+        self.toggle_hotkey_edit = QKeySequenceEdit(hotkey_widget)
+        self.toggle_hotkey_edit.setMaximumSequenceLength(1)
+        self.toggle_hotkey_edit.setKeySequence(
+            QKeySequence.fromString(
+                config.toggle_hotkey,
+                QKeySequence.SequenceFormat.PortableText,
+            )
+            if config.toggle_hotkey
+            else QKeySequence()
+        )
+        self.clear_hotkey_button = QPushButton("清除", hotkey_widget)
+        self.clear_hotkey_button.clicked.connect(self.toggle_hotkey_edit.clear)
+        hotkey_layout.addWidget(self.toggle_hotkey_edit, 1)
+        hotkey_layout.addWidget(self.clear_hotkey_button, 0)
+        self._add_setting(
+            grid,
+            "切換哨兵快捷鍵",
+            hotkey_widget,
+            "快捷鍵：單擊欄位後按下組合鍵，可在任何程式開啟／關閉哨兵；"
+            "需含 Ctrl、Alt、Shift 或 Win（F1–F24 可單獨使用）。"
+            "按「清除」可停用（預設 Ctrl+Alt+S）。",
+        )
+
         self.autostart_check = QCheckBox("啟用", self)
         self.autostart_check.setChecked(config.autostart)
         self._add_setting(
@@ -263,6 +292,10 @@ class SettingsDialog(QDialog):
         retention_days = (
             None if retention_data in (0, None) else int(retention_data)
         )
+        hotkey_text = self.toggle_hotkey_edit.keySequence().toString(
+            QKeySequence.SequenceFormat.PortableText
+        )
+        toggle_hotkey = normalize_hotkey(hotkey_text) or ""
         return AppConfig(
             camera_index=int(self.camera_combo.currentData()),
             capture_interval_sec=int(self.capture_interval_spin.value()),
@@ -271,6 +304,7 @@ class SettingsDialog(QDialog):
             retention_days=retention_days,
             record_window_title=self.record_title_check.isChecked(),
             notify_on_event_start=self.notify_start_check.isChecked(),
+            toggle_hotkey=toggle_hotkey,
             autostart=self.autostart_check.isChecked(),
             photos_dir=self.photos_dir_edit.text().strip(),
         )
@@ -286,7 +320,15 @@ class SettingsDialog(QDialog):
         return answer == QMessageBox.StandardButton.Yes
 
     def accept(self) -> None:
-        config = self.collect_config()
+        try:
+            config = self.collect_config()
+        except ValueError as exc:
+            QMessageBox.warning(
+                self,
+                "快捷鍵無效",
+                str(exc),
+            )
+            return
         if not config.photos_dir:
             QMessageBox.warning(
                 self,

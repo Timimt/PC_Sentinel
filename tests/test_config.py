@@ -29,6 +29,7 @@ def test_defaults_follow_localappdata_environment(tmp_path):
     assert config.record_window_title is True
     assert config.notify_on_event_start is True
     assert config.autostart is True
+    assert config.toggle_hotkey == "Ctrl+Alt+S"
     assert config.photos_dir == str(local / "PC_Sentinel" / "Photos")
 
 
@@ -50,6 +51,7 @@ def test_save_and_load_round_trip_with_unicode_path(tmp_path):
     config.record_window_title = False
     config.notify_on_event_start = False
     config.autostart = False
+    config.toggle_hotkey = "Ctrl+Shift+H"
     config.photos_dir = str(photos)
 
     saved = store.save(config)
@@ -60,6 +62,7 @@ def test_save_and_load_round_trip_with_unicode_path(tmp_path):
     raw = json.loads(raw_text)
     assert raw["daily_photo_limit"] == 0
     assert raw["retention_days"] is None
+    assert raw["toggle_hotkey"] == "Ctrl+Shift+H"
     assert raw["photos_dir"] == str(photos)
     assert store.load() == config
 
@@ -117,6 +120,45 @@ def test_out_of_range_and_invalid_values_are_normalised(tmp_path):
     assert values.notify_on_event_start is True
     assert values.autostart is True
     assert values.photos_dir == str(store.root_dir / "MyPhotos")
+
+
+def test_toggle_hotkey_sanitize_legacy_empty_disabled_and_invalid(tmp_path):
+    store = ConfigStore(tmp_path / "PC_Sentinel")
+
+    # 舊設定的 config.json 沒有 toggle_hotkey：升級後使用預設快捷鍵。
+    legacy = sanitize_config(
+        {},
+        default_photos_dir=store.default_photos_dir,
+        root_dir=store.root_dir,
+    )
+    assert legacy.toggle_hotkey == "Ctrl+Alt+S"
+
+    configured = sanitize_config(
+        {"toggle_hotkey": " meta + shift + h "},
+        default_photos_dir=store.default_photos_dir,
+        root_dir=store.root_dir,
+    )
+    assert configured.toggle_hotkey == "Shift+Win+H"
+
+    disabled = sanitize_config(
+        {"toggle_hotkey": ""},
+        default_photos_dir=store.default_photos_dir,
+        root_dir=store.root_dir,
+    )
+    assert disabled.toggle_hotkey == ""
+    disabled_null = sanitize_config(
+        {"toggle_hotkey": None},
+        default_photos_dir=store.default_photos_dir,
+        root_dir=store.root_dir,
+    )
+    assert disabled_null.toggle_hotkey == ""
+
+    invalid = sanitize_config(
+        {"toggle_hotkey": "S"},
+        default_photos_dir=store.default_photos_dir,
+        root_dir=store.root_dir,
+    )
+    assert invalid.toggle_hotkey == "Ctrl+Alt+S"
 
     high = sanitize_config(
         {

@@ -149,3 +149,19 @@
   匯入；沒有將視窗標題或按鍵內容寫入 logger 的呼叫。
 - 全套測試：135 passed；加上 `-W error` 亦為 135 passed。
 - 最終主程式執行中，PID 23544；Startup 捷徑存在，狀態為待命。
+
+## 追加功能：自訂全域快捷鍵
+
+- 日期：2026-12-17（Asia/Taipei）
+- 新增 `hotkey.py` 與設定 `toggle_hotkey`（預設 `Ctrl+Alt+S`；舊版
+  `config.json` 沒有此欄位時自動採用預設值；空字串代表停用）。
+- 設定頁新增第 10 項「切換哨兵快捷鍵」：`QKeySequenceEdit` 擷取單一組合鍵、
+  「清除」按鈕停用；不合法（沒有修飾鍵且非 F1–F24）會警告且不儲存設定。
+- 以 Medium Integrity 啟動新版（PID 36848）。從另一個 Medium Python 嘗試
+  重複註冊 `Ctrl+Alt+S`，得到 `RegisterHotKey` 失敗、最後錯誤碼 1409
+  （ERROR_HOTKEY_ALREADY_REGISTERED），確認主程式已成功註冊預設快捷鍵。
+- 對主程式隱藏電源視窗送出兩次 `WM_HOTKEY`（`HOTKEY_ID`）：資料庫
+  `sentinel_armed`／`sentinel_disarmed` 各由 5 筆增為 6 筆，表示快捷鍵
+  訊息確實走過「待命 → 已啟動 → 待命」路徑，且沒有開啟攝影機或新增事件。
+- 尚未由使用者實際按一次硬體組合鍵；OS 註冊與 WM_HOTKEY 路徑已實機確認。
+- 全套測試：152 passed；加上 `-W error` 亦為 152 passed。

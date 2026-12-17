@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from hotkey import normalize_hotkey
+
 APP_DIR_NAME = "PC_Sentinel"
 CONFIG_FILENAME = "config.json"
 
@@ -20,6 +22,7 @@ DEFAULT_RETENTION_DAYS: int | None = 90
 DEFAULT_RECORD_WINDOW_TITLE = True
 DEFAULT_NOTIFY_ON_EVENT_START = True
 DEFAULT_AUTOSTART = True
+DEFAULT_TOGGLE_HOTKEY = "Ctrl+Alt+S"
 
 CAPTURE_INTERVAL_RANGE_SEC = (5, 60)
 INACTIVITY_TIMEOUT_RANGE_SEC = (10, 120)
@@ -53,6 +56,7 @@ class AppConfig:
     record_window_title: bool = DEFAULT_RECORD_WINDOW_TITLE
     notify_on_event_start: bool = DEFAULT_NOTIFY_ON_EVENT_START
     autostart: bool = DEFAULT_AUTOSTART
+    toggle_hotkey: str = DEFAULT_TOGGLE_HOTKEY
     photos_dir: str = field(default_factory=_platform_default_photos_dir)
 
     def to_dict(self) -> dict[str, Any]:
@@ -65,6 +69,7 @@ class AppConfig:
             "record_window_title": self.record_window_title,
             "notify_on_event_start": self.notify_on_event_start,
             "autostart": self.autostart,
+            "toggle_hotkey": self.toggle_hotkey,
             "photos_dir": self.photos_dir,
         }
 
@@ -167,6 +172,18 @@ def sanitize_config(
         data.get("notify_on_event_start"), defaults.notify_on_event_start
     )
     autostart = _to_bool(data.get("autostart"), defaults.autostart)
+    raw_hotkey = data.get("toggle_hotkey", defaults.toggle_hotkey)
+    if raw_hotkey is None:
+        toggle_hotkey = ""
+    elif isinstance(raw_hotkey, str):
+        try:
+            normalized_hotkey = normalize_hotkey(raw_hotkey)
+        except ValueError:
+            toggle_hotkey = defaults.toggle_hotkey
+        else:
+            toggle_hotkey = normalized_hotkey or ""
+    else:
+        toggle_hotkey = defaults.toggle_hotkey
 
     root = Path(root_dir) if root_dir is not None else None
     photos_dir = _normalise_photos_dir(
@@ -184,6 +201,7 @@ def sanitize_config(
         record_window_title=record_window_title,
         notify_on_event_start=notify_on_event_start,
         autostart=autostart,
+        toggle_hotkey=toggle_hotkey,
         photos_dir=photos_dir,
     )
 

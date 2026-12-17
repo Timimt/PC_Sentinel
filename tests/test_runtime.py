@@ -365,6 +365,10 @@ def test_runtime_system_event_inbox_wiring(tmp_path, monkeypatch):
         assert runtime.state is SentinelState.ARMED
         runtime._inbox.put(("show_panel", None))
         assert _wait_until(lambda: show_panel_calls == [True])
+        runtime._inbox.put(("toggle_hotkey", None))
+        assert _wait_until(lambda: runtime.state is SentinelState.IDLE)
+        runtime._inbox.put(("toggle_hotkey", None))
+        assert _wait_until(lambda: runtime.state is SentinelState.ARMED)
         assert errors == []
     finally:
         runtime.shutdown()

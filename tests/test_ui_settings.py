@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from PySide6.QtWidgets import QDialog
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeySequence
+from PySide6.QtWidgets import QDialog, QMessageBox
 
 from config import ConfigStore
 from ui_settings import SettingsDialog
@@ -43,9 +45,17 @@ def test_settings_defaults_ranges_and_descriptions(qapp, tmp_path):
         assert dialog.record_title_check.isChecked() is True
         assert dialog.notify_start_check.isChecked() is True
         assert dialog.autostart_check.isChecked() is True
+        assert (
+            dialog.toggle_hotkey_edit.keySequence().toString(
+                QKeySequence.SequenceFormat.PortableText
+            )
+            == "Ctrl+Alt+S"
+        )
+        assert dialog.clear_hotkey_button.text() == "清除"
         assert dialog.photos_dir_edit.text() == config.photos_dir
-        assert len(dialog.setting_descriptions) == 9
+        assert len(dialog.setting_descriptions) == 10
         assert all(text.strip() for text in dialog.setting_descriptions)
+        assert any("快捷鍵" in text for text in dialog.setting_descriptions)
         assert "鎖定畫面" in dialog.locked_screen_notice.text()
         assert "安全桌面" in dialog.locked_screen_notice.text()
         assert "無法" in dialog.locked_screen_notice.text()
@@ -72,6 +82,12 @@ def test_settings_collects_and_saves_all_values(qapp, tmp_path):
         dialog.record_title_check.setChecked(False)
         dialog.notify_start_check.setChecked(False)
         dialog.autostart_check.setChecked(False)
+        dialog.toggle_hotkey_edit.setKeySequence(
+            QKeySequence.fromString(
+                "Ctrl+Shift+H",
+                QKeySequence.SequenceFormat.PortableText,
+            )
+        )
         photos = tmp_path / "SafePhotos"
         dialog.photos_dir_edit.setText(str(photos))
 
@@ -87,6 +103,7 @@ def test_settings_collects_and_saves_all_values(qapp, tmp_path):
         assert new.record_window_title is False
         assert new.notify_on_event_start is False
         assert new.autostart is False
+        assert new.toggle_hotkey == "Ctrl+Shift+H"
         assert new.photos_dir == str(photos)
         assert dialog.saved_config is not None
     finally:
@@ -135,6 +152,49 @@ def test_settings_custom_camera_options_and_cancel(qapp, tmp_path):
         assert dialog.camera_combo.currentData() == 2
         dialog.reject()
         assert saved == []
+        assert dialog.result() != QDialog.DialogCode.Accepted
+    finally:
+        dialog.deleteLater()
+
+
+def test_settings_clear_hotkey_disables_it(qapp, tmp_path):
+    _store, config = _config(tmp_path)
+    dialog = SettingsDialog(config, environ=_environment(tmp_path))
+    try:
+        dialog.clear_hotkey_button.click()
+        assert (
+            dialog.toggle_hotkey_edit.keySequence().toString(
+                QKeySequence.SequenceFormat.PortableText
+            )
+            == ""
+        )
+        assert dialog.collect_config().toggle_hotkey == ""
+    finally:
+        dialog.deleteLater()
+
+
+def test_settings_invalid_hotkey_warns_and_does_not_save(
+    qapp, tmp_path, monkeypatch
+):
+    _store, config = _config(tmp_path)
+    saved = []
+    dialog = SettingsDialog(
+        config,
+        on_save=lambda new: saved.append(new),
+        environ=_environment(tmp_path),
+    )
+    warnings = []
+    try:
+        dialog.toggle_hotkey_edit.setKeySequence(QKeySequence(Qt.Key.Key_S))
+        monkeypatch.setattr(
+            QMessageBox,
+            "warning",
+            staticmethod(lambda *_a, **_k: warnings.append(_a[2]) or None),
+        )
+        dialog.accept()
+        assert saved == []
+        assert warnings
+        assert "Ctrl" in warnings[0]
         assert dialog.result() != QDialog.DialogCode.Accepted
     finally:
         dialog.deleteLater()

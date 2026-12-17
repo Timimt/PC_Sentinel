@@ -7,6 +7,7 @@ import logging
 from ctypes import wintypes
 from typing import Callable
 
+from hotkey import parse_hotkey
 from raw_input import WNDCLASSW, _WNDPROC as WNDPROC, kernel32, user32
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,8 @@ NOTIFY_FOR_THIS_SESSION = 0
 
 WM_CLOSE = 0x0010
 WM_DESTROY = 0x0002
+WM_HOTKEY = 0x0312
+HOTKEY_ID = 0x5043
 ERROR_CLASS_ALREADY_EXISTS = 1410
 
 wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
@@ -43,8 +46,18 @@ kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
 kernel32.SetThreadExecutionState.restype = wintypes.DWORD
 
 SHOW_PANEL_MESSAGE_NAME = "PCSentinelShowPanel"
+HOTKEY_UPDATE_MESSAGE_NAME = "PCSentinelUpdateHotkey"
 user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.RegisterHotKey.argtypes = [
+    wintypes.HWND,
+    ctypes.c_int,
+    wintypes.UINT,
+    wintypes.UINT,
+]
+user32.RegisterHotKey.restype = wintypes.BOOL
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wintypes.BOOL
 
 
 class PowerSessionError(RuntimeError):
@@ -54,6 +67,10 @@ class PowerSessionError(RuntimeError):
 def show_panel_message_id() -> int:
     """同一個字串在 Windows 會得到相同的 registered message ID。"""
     return int(user32.RegisterWindowMessageW(SHOW_PANEL_MESSAGE_NAME))
+
+
+def hotkey_update_message_id() -> int:
+    return int(user32.RegisterWindowMessageW(HOTKEY_UPDATE_MESSAGE_NAME))
 
 
 def set_thread_execution_state(flags: int) -> int:
@@ -86,6 +103,8 @@ class PowerSessionWindow:
         on_lock: Callable[[], None] | None = None,
         on_unlock: Callable[[], None] | None = None,
         on_show_panel: Callable[[], None] | None = None,
+        on_toggle_hotkey: Callable[[], None] | None = None,
+        on_apply_hotkey: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
         self._on_suspend = on_suspend
@@ -93,8 +112,13 @@ class PowerSessionWindow:
         self._on_lock = on_lock
         self._on_unlock = on_unlock
         self._on_show_panel = on_show_panel
+        self._on_toggle_hotkey = on_toggle_hotkey
+        self._on_apply_hotkey = on_apply_hotkey
         self._on_error = on_error
         self._show_panel_message = show_panel_message_id()
+        self._hotkey_update_message = hotkey_update_message_id()
+        self._hotkey_registered = False
+        self._hotkey_text = ""
         self._hwnd: int | None = None
         self._hinstance: int | None = None
         self._class_registered = False
@@ -179,6 +203,53 @@ class PowerSessionWindow:
         self._session_registered = True
         return self._hwnd
 
+    def set_hotkey(self, text: str | None) -> bool:
+        """必須在視窗所屬執行緒呼叫；回傳是否成功註冊了快捷鍵。"""
+        hwnd = self._hwnd
+        if hwnd is None:
+            raise PowerSessionError("電源視窗尚未建立")
+        self._unregister_hotkey(hwnd)
+        parsed = parse_hotkey(text)
+        if parsed is None:
+            self._hotkey_text = ""
+            return False
+        modifiers, vk = parsed.win32_parameters()
+        ok = user32.RegisterHotKey(
+            wintypes.HWND(hwnd),
+            HOTKEY_ID,
+            modifiers,
+            vk,
+        )
+        if not ok:
+            error_code = ctypes.get_last_error()
+            raise PowerSessionError(
+                "RegisterHotKey 失敗"
+                f"（錯誤碼 {error_code}）：{parsed.canonical}"
+            )
+        self._hotkey_registered = True
+        self._hotkey_text = parsed.canonical
+        return True
+
+    @property
+    def hotkey_text(self) -> str:
+        return self._hotkey_text
+
+    def _unregister_hotkey(self, hwnd: int) -> None:
+        if self._hotkey_registered:
+            self._hotkey_registered = False
+            try:
+                user32.UnregisterHotKey(wintypes.HWND(hwnd), HOTKEY_ID)
+            except Exception:
+                pass
+        self._hotkey_text = ""
+
+    def request_apply_hotkey(self) -> bool:
+        hwnd = self._hwnd
+        message = self._hotkey_update_message
+        if hwnd is None or not message:
+            return False
+        return bool(user32.PostMessageW(hwnd, message, 0, 0))
+
     def request_close(self) -> bool:
         hwnd = self._hwnd
         if hwnd is None:
@@ -188,6 +259,7 @@ class PowerSessionWindow:
     def destroy(self) -> None:
         hwnd = self._hwnd
         if hwnd is not None:
+            self._unregister_hotkey(hwnd)
             if self._session_registered:
                 self._session_registered = False
                 try:
@@ -230,10 +302,18 @@ class PowerSessionWindow:
             elif self._show_panel_message and msg == self._show_panel_message:
                 self._call(self._on_show_panel)
                 return 0
+            elif self._hotkey_update_message and msg == self._hotkey_update_message:
+                self._call(self._on_apply_hotkey)
+                return 0
+            elif msg == WM_HOTKEY:
+                if int(wparam) == HOTKEY_ID and self._hotkey_registered:
+                    self._call(self._on_toggle_hotkey)
+                    return 0
             elif msg == WM_CLOSE:
                 user32.DestroyWindow(hwnd)
                 return 0
             elif msg == WM_DESTROY:
+                self._unregister_hotkey(hwnd)
                 self._hwnd = None
                 user32.PostQuitMessage(0)
                 return 0

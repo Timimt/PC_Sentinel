@@ -90,10 +90,13 @@ class Win32EventThread(threading.Thread):
         inbox: "queue.Queue[tuple[str, Any]]",
         *,
         raw_enabled: bool = True,
+        hotkey: str = "",
     ) -> None:
         super().__init__(name="PC-Sentinel-Win32", daemon=True)
         self._inbox = inbox
         self._raw_enabled = raw_enabled
+        self._hotkey_lock = threading.Lock()
+        self._pending_hotkey = hotkey or ""
         self.ready = threading.Event()
         self.startup_error: BaseException | None = None
         self.window: RawInputWindow | None = None
@@ -124,6 +127,36 @@ class Win32EventThread(threading.Thread):
     def _on_show_panel_requested(self) -> None:
         self._inbox.put(("show_panel", None))
 
+    def _on_toggle_hotkey(self) -> None:
+        self._inbox.put(("toggle_hotkey", None))
+
+    def _apply_pending_hotkey(self) -> None:
+        with self._hotkey_lock:
+            text = self._pending_hotkey
+        window = self.power_window
+        if window is None or window.hwnd is None:
+            return
+        try:
+            window.set_hotkey(text)
+        except Exception as exc:
+            self._on_error(
+                f"無法註冊全域快捷鍵（{text or '停用'}）："
+                f"{type(exc).__name__}: {exc}"
+            )
+
+    def set_hotkey(self, text: str) -> None:
+        """由引擎執行緒呼叫；真正的 RegisterHotKey 在訊息執行緒套用。"""
+        with self._hotkey_lock:
+            self._pending_hotkey = text or ""
+        window = self.power_window
+        if window is not None:
+            try:
+                window.request_apply_hotkey()
+            except Exception as exc:
+                self._on_error(
+                    f"要求更新快捷鍵失敗：{type(exc).__name__}: {exc}"
+                )
+
     def run(self) -> None:
         try:
             if self._raw_enabled:
@@ -135,9 +168,12 @@ class Win32EventThread(threading.Thread):
                 on_lock=self._on_session_lock,
                 on_unlock=self._on_session_unlock,
                 on_show_panel=self._on_show_panel_requested,
+                on_toggle_hotkey=self._on_toggle_hotkey,
+                on_apply_hotkey=self._apply_pending_hotkey,
                 on_error=self._on_error,
             )
             self.power_window.create()
+            self._apply_pending_hotkey()
             self.watcher = ForegroundWatcher(
                 self._on_foreground,
                 self._on_error,
@@ -281,6 +317,7 @@ class SentinelRuntime:
                     self._win32_thread = Win32EventThread(
                         self._inbox,
                         raw_enabled=self._enable_raw_input,
+                        hotkey=config.toggle_hotkey,
                     )
                     self._win32_thread.start()
                     if not self._win32_thread.ready.wait(timeout=10.0):
@@ -738,6 +775,11 @@ class SentinelRuntime:
                 actions = engine.arm(now)
             elif tag == "stop":
                 actions = engine.stop(now)
+            elif tag == "toggle_hotkey":
+                if engine.state is SentinelState.IDLE:
+                    actions = engine.arm(now)
+                else:
+                    actions = engine.stop(now)
             elif tag == "power_suspend":
                 actions = engine.handle_power_suspend(now)
             elif tag == "power_resume":
@@ -795,6 +837,8 @@ class SentinelRuntime:
                 camera_index=config.camera_index,
                 photos_root=Path(config.photos_dir),
             )
+        if self._win32_thread is not None:
+            self._win32_thread.set_hotkey(config.toggle_hotkey)
         self._run_retention_cleanup(config)
 
     def _relative_to_root(self, path: Path) -> str:
