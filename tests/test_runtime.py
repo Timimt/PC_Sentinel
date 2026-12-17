@@ -15,6 +15,7 @@ from event_engine import (
     InputKind,
     SentinelState,
 )
+from foreground import ForegroundChange
 from runtime import SentinelRuntime
 from storage import Storage
 from tests.helpers import TAIPEI
@@ -67,6 +68,10 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path, monkeypatc
         power_session,
         "set_keep_awake",
         lambda enabled: power_calls.append(enabled) or 1,
+    )
+    monkeypatch.setattr(
+        "runtime.current_foreground_change",
+        lambda: ForegroundChange(202, "notepad.exe", "Test Note"),
     )
 
     def capture_factory(index, backend):
@@ -131,6 +136,11 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path, monkeypatc
         assert runtime.state is SentinelState.CAPTURING
         assert any(kind == "event_start" for kind, _ in notifications)
         assert data_changes
+        foreground = runtime.list_foreground_activity(event_id)
+        assert len(foreground) == 1
+        assert foreground[0]["process_name"] == "notepad.exe"
+        assert foreground[0]["window_title"] == "Test Note"
+        assert foreground[0]["event_id"] == event_id
 
         photos = runtime.list_photos(event_id, limit=50)
         assert len(photos) == 1
@@ -162,6 +172,7 @@ def test_runtime_arm_input_photo_foreground_and_manual_stop(tmp_path, monkeypatc
         runtime.shutdown()
 
     assert runtime.is_started is False
+    assert errors == []
     remaining = [
         thread.name
         for thread in threading.enumerate()

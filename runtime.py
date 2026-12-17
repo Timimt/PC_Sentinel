@@ -50,7 +50,11 @@ from event_engine import (
     WriteActivity,
     WriteInputBucket,
 )
-from foreground import ForegroundChange, ForegroundWatcher
+from foreground import (
+    ForegroundChange,
+    ForegroundWatcher,
+    current_foreground_change,
+)
 import power_session
 from power_session import PowerSessionWindow
 from raw_input import (
@@ -529,7 +533,7 @@ class SentinelRuntime:
             if not self._started and self._storage is None:
                 return
             self._started = False
-            self._inbox.put(("shutdown",))
+            self._inbox.put(("shutdown", None))
             engine_thread = self._engine_thread
             if engine_thread is not None:
                 engine_thread.join(timeout=timeout)
@@ -741,9 +745,11 @@ class SentinelRuntime:
                     now = self.clock.monotonic()
                 timeout = max(0.0, next_tick - now)
                 try:
-                    tag, payload = self._inbox.get(timeout=timeout)
+                    item = self._inbox.get(timeout=timeout)
                 except queue.Empty:
                     continue
+                tag = item[0]
+                payload = item[1] if len(item) > 1 else None
                 if tag == "shutdown":
                     self._shutdown_on_engine()
                     break
@@ -785,6 +791,10 @@ class SentinelRuntime:
             return
         try:
             now = self.clock.monotonic()
+            previous_event = engine.current_event
+            previous_event_id = (
+                previous_event.event_id if previous_event is not None else None
+            )
             if tag == "arm":
                 actions = engine.arm(now)
             elif tag == "stop":
@@ -836,6 +846,31 @@ class SentinelRuntime:
             else:
                 logger.warning("收到未知的執行期事件：%s", tag)
                 actions = []
+            current_event = engine.current_event
+            if (
+                current_event is not None
+                and current_event.event_id != previous_event_id
+            ):
+                # 前景沒有改變時不會有 foreground 訊息；事件開始時補一次
+                # 快照，確保每個事件都知道當時在哪個視窗。
+                try:
+                    change = current_foreground_change()
+                except Exception as exc:
+                    logger.warning(
+                        "讀取事件開始時的前景視窗失敗：%s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    change = None
+                if change is not None:
+                    actions.extend(
+                        engine.handle_foreground_change(
+                            change.process_name or "",
+                            change.window_title,
+                            window_key=change.hwnd,
+                            now=now,
+                        )
+                    )
             self._dispatch_actions(actions)
         except Exception as exc:
             self._report_error(

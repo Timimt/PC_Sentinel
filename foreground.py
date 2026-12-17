@@ -71,6 +71,8 @@ user32.GetWindowTextW.argtypes = [
     ctypes.c_int,
 ]
 user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
 
 kernel32.OpenProcess.argtypes = [
     wintypes.DWORD,
@@ -158,6 +160,14 @@ def read_foreground_change(hwnd: int) -> ForegroundChange:
         process_name=process_name,
         window_title=get_window_title(hwnd),
     )
+
+
+def current_foreground_change() -> ForegroundChange | None:
+    """讀取目前前景視窗；供事件開始時記錄一次快照，沒有前景視窗回 None。"""
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    if hwnd <= 0:
+        return None
+    return read_foreground_change(hwnd)
 
 
 class ForegroundWatcher:

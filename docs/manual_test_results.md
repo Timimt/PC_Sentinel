@@ -221,6 +221,28 @@
   仍得到 Windows 1409，確認快捷鍵已註冊。實際按鍵行為待使用者下一次按快捷鍵確認。
 - 全套測試：157 passed；加上 `-W error` 亦為 157 passed。
 
+## 修正：事件開始時的前景快照與正常關閉
+
+- 日期：2026-12-17（Asia/Taipei）
+- 現象：23:41:41 的事件有 5 張照片，但「前景視窗紀錄」是空的。比對資料庫後
+  發現較早的事件有前景紀錄（23:34 的事件有 3 筆），代表 SetWinEventHook 正常；
+  原本只有前景「改變時」才記錄，若使用者全程待在同一個視窗，該事件就不會有
+  任何前景資料。
+- 修正：
+  - 事件建立時由 runtime 讀取目前前景視窗（`GetForegroundWindow` +
+    既有程序名稱／標題讀取），補一筆 `foreground_change` 快照到該事件；之後
+    前景改變仍由 watcher 記錄。視窗標題仍受「記錄視窗標題」設定控制。
+  - 修正 `runtime.shutdown()` 的引擎收件匣：原本放入單元素 `("shutdown",)`，而
+    引擎迴圈固定解包兩個值，會在正常關閉時產生
+    `ValueError: not enough values to unpack`（日誌 23:31:04 的錯誤）。現在改為
+    二元素並讓迴圈容忍缺少 payload 的訊息，關閉時能正常處理 app_exit。
+- 測試新增／更新：runtime 整合測試注入假的目前前景快照並確認新事件有一筆
+  `foreground_change`；並在 `runtime.shutdown()` 之後斷言 errors 為空，涵蓋
+  正常關閉的回歸。全套 157 個測試於 `-W error` 通過。
+- 已重新啟動：先以 Startup 捷徑確認可啟動；再改用 WMI `Win32_Process.Create`
+  建立獨立背景實例（PID 31100，父程序 `WmiPrvSE.exe`），避免被 DSH 工作物件
+  一起關閉。日誌正常；請使用者下一次操作時確認事件的前景視窗紀錄會出現在面板中。
+
 ## 修正：關閉 DSH 後程式仍消失（啟動程序被工作物件綁住）
 
 - 日期：2026-12-17（Asia/Taipei）
