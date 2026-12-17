@@ -75,6 +75,7 @@ class CreateEvent:
 @dataclass(frozen=True, slots=True)
 class OpenCamera:
     event_id: str
+    start_time: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,7 +590,9 @@ class EventEngine:
     ) -> list[Action]:
         actions: list[Action] = []
         if not event.camera_open:
-            actions.append(OpenCamera(event.event_id))
+            actions.append(
+                OpenCamera(event.event_id, start_time=event.start_time)
+            )
             event.camera_open = True
         actions.append(TakePhoto(event.event_id, reason=reason))
         event.photo_in_flight = True
