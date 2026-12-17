@@ -121,6 +121,9 @@ class Win32EventThread(threading.Thread):
     def _on_session_unlock(self) -> None:
         self._inbox.put(("session_unlock", None))
 
+    def _on_show_panel_requested(self) -> None:
+        self._inbox.put(("show_panel", None))
+
     def run(self) -> None:
         try:
             if self._raw_enabled:
@@ -131,6 +134,7 @@ class Win32EventThread(threading.Thread):
                 on_resume=self._on_power_resume,
                 on_lock=self._on_session_lock,
                 on_unlock=self._on_session_unlock,
+                on_show_panel=self._on_show_panel_requested,
                 on_error=self._on_error,
             )
             self.power_window.create()
@@ -208,6 +212,7 @@ class SentinelRuntime:
         on_error: Callable[[str], None] | None = None,
         on_release_result: Callable[[CameraReleaseResult], None] | None = None,
         disk_free_provider: Callable[[], int | None] | None = None,
+        on_show_panel_requested: Callable[[], None] | None = None,
     ) -> None:
         self.config_store = config_store
         self.root_dir = Path(config_store.root_dir)
@@ -220,6 +225,7 @@ class SentinelRuntime:
         self._on_notify = on_notify
         self._on_error = on_error
         self._on_release_result = on_release_result
+        self._on_show_panel_requested = on_show_panel_requested
         self._disk_free_provider = disk_free_provider or self._default_disk_free_bytes
 
         self._config_lock = threading.Lock()
@@ -740,6 +746,9 @@ class SentinelRuntime:
                 actions = engine.handle_session_lock(now)
             elif tag == "session_unlock":
                 actions = engine.handle_session_unlock(now)
+            elif tag == "show_panel":
+                self._fire(self._on_show_panel_requested)
+                actions = []
             elif tag == "input":
                 actions = engine.handle_input(payload, now)
             elif tag == "raw_input":

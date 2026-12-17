@@ -325,6 +325,8 @@ class MainWindow(QMainWindow):
 
     def show_and_raise(self) -> None:
         self.show()
+        if self.isMinimized():
+            self.showNormal()
         self.raise_()
         self.activateWindow()
 

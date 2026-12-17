@@ -42,9 +42,18 @@ wtsapi32.WTSUnRegisterSessionNotification.restype = wintypes.BOOL
 kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
 kernel32.SetThreadExecutionState.restype = wintypes.DWORD
 
+SHOW_PANEL_MESSAGE_NAME = "PCSentinelShowPanel"
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+
 
 class PowerSessionError(RuntimeError):
     """電源或工作階段通知的錯誤。"""
+
+
+def show_panel_message_id() -> int:
+    """同一個字串在 Windows 會得到相同的 registered message ID。"""
+    return int(user32.RegisterWindowMessageW(SHOW_PANEL_MESSAGE_NAME))
 
 
 def set_thread_execution_state(flags: int) -> int:
@@ -76,13 +85,16 @@ class PowerSessionWindow:
         on_resume: Callable[[], None] | None = None,
         on_lock: Callable[[], None] | None = None,
         on_unlock: Callable[[], None] | None = None,
+        on_show_panel: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
         self._on_suspend = on_suspend
         self._on_resume = on_resume
         self._on_lock = on_lock
         self._on_unlock = on_unlock
+        self._on_show_panel = on_show_panel
         self._on_error = on_error
+        self._show_panel_message = show_panel_message_id()
         self._hwnd: int | None = None
         self._hinstance: int | None = None
         self._class_registered = False
@@ -215,6 +227,9 @@ class PowerSessionWindow:
                 if wparam == WTS_SESSION_UNLOCK:
                     self._call(self._on_unlock)
                     return 0
+            elif self._show_panel_message and msg == self._show_panel_message:
+                self._call(self._on_show_panel)
+                return 0
             elif msg == WM_CLOSE:
                 user32.DestroyWindow(hwnd)
                 return 0

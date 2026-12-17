@@ -330,6 +330,7 @@ def test_runtime_system_event_inbox_wiring(tmp_path, monkeypatch):
     config = config_store.defaults()
     notifications: list[tuple[str, str]] = []
     errors: list[str] = []
+    show_panel_calls: list[bool] = []
     monkeypatch.setattr(power_session, "set_keep_awake", lambda _enabled: 1)
     runtime = SentinelRuntime(
         config_store,
@@ -338,6 +339,7 @@ def test_runtime_system_event_inbox_wiring(tmp_path, monkeypatch):
         on_notify=lambda kind, message: notifications.append((kind, message)),
         on_error=errors.append,
         disk_free_provider=lambda: DISK_LOW_THRESHOLD_BYTES * 10,
+        on_show_panel_requested=lambda: show_panel_calls.append(True),
     )
     try:
         runtime.start()
@@ -361,6 +363,8 @@ def test_runtime_system_event_inbox_wiring(tmp_path, monkeypatch):
             lambda: bool(runtime._require_storage().list_activity(kind="power_resume"))
         )
         assert runtime.state is SentinelState.ARMED
+        runtime._inbox.put(("show_panel", None))
+        assert _wait_until(lambda: show_panel_calls == [True])
         assert errors == []
     finally:
         runtime.shutdown()

@@ -276,6 +276,22 @@ def test_closing_window_only_hides_until_prepare_for_quit(qapp, tmp_path):
     assert window.isVisible() is False
 
 
+def test_show_and_raise_restores_a_minimized_window(qapp, tmp_path):
+    window = MainWindow(_make_backend(tmp_path))
+    try:
+        window.show()
+        qapp.processEvents()
+        window.showMinimized()
+        qapp.processEvents()
+        assert window.isMinimized() is True
+        window.show_and_raise()
+        qapp.processEvents()
+        assert window.isMinimized() is False
+        assert window.isVisible() is True
+    finally:
+        window.prepare_for_quit()
+
+
 def test_confirm_deletion_requires_two_confirmation_dialogs(
     qapp, tmp_path, monkeypatch
 ):

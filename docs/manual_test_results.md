@@ -119,3 +119,22 @@
 - 保存期限清理：啟動時與每日第一次 tick 執行；逾期照片檔刪除並標記
   `photos.deleted=1`，事件與活動紀錄保留。設定保留期限後也會立即重新清理。
 - 全套測試：124 passed；加上 `-W error` 亦為 124 passed。
+
+## Phase 7：開機常駐與單一實例
+
+- 日期：2026-12-17（Asia/Taipei）
+- 以 Medium Integrity Python 實際啟動 Phase 7 主程式；因 `autostart=true`，
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\PC Sentinel.lnk`
+  已建立（只寫入使用者 Startup 資料夾，沒有修改登錄檔）。
+- 以 PowerShell 讀回實際捷徑內容：
+  - TargetPath：`C:\Users\Timimt\PC_Sentinel\.venv\Scripts\pythonw.exe`
+  - Arguments：`"C:\Users\Timimt\PC_Sentinel\main.py" --background`
+  - WorkingDirectory：`C:\Users\Timimt\PC_Sentinel`
+  - WindowStyle：7（最小化；pythonw 本身不會顯示 console 視窗）
+- 關閉／最小化控制面板後，再啟動一次 `main.py`：第二個程序約 1.1 秒以結束碼 0
+  退出，工作管理員仍只有一個 `python.exe`（PID 23544）；既有控制面板會重新顯示。
+  最小化狀態的視窗也能還原（`show_and_raise` 在最小化時呼叫 `showNormal`）。
+- `autostart` 停用時只移除 PC Sentinel 自己的 Startup 捷徑，其他 Startup 檔案不動；
+  相關建立／移除／強制更新與 PowerSessionWindow 自訂訊息已由測試涵蓋。
+- 尚未實際登出／重新登入 Windows；已確認 Startup 捷徑的目標、參數與工作資料夾。
+- 全套測試：135 passed；加上 `-W error` 亦為 135 passed。

@@ -1,10 +1,4 @@
-"""PC Sentinel 程式進入點：建立 Qt 應用、背景執行期、系統匣與控制面板。
-
-Phase 5 的範圍：
-    * 系統匣四狀態圖示、單擊延遲／雙擊、右鍵選單、通知節流。
-    * 控制面板、設定頁與結束程式確認。
-    * 單一實例、電源／鎖定、保存期限排程與開機常駐會在後續 Phase 接上。
-"""
+"""PC Sentinel 程式進入點：Qt、背景執行期、系統匣、控制面板與開機常駐。"""
 
 from __future__ import annotations
 
@@ -17,9 +11,11 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
+from autostart import sync_autostart
 from config import ConfigStore, photos_dir_warning_reasons
 from event_engine import SentinelState
 from runtime import SentinelRuntime
+from single_instance import SingleInstanceGuard, request_existing_instance
 from tray import TrayController, make_state_icon
 from ui_main import MainWindow
 from ui_settings import SettingsDialog
@@ -34,6 +30,7 @@ class RuntimeBridge(QObject):
     data_changed = Signal()
     notified = Signal(str, str)
     error = Signal(str)
+    show_panel_requested = Signal()
 
 
 def configure_logging(root_dir: Path) -> Path:
@@ -62,9 +59,25 @@ def build_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """單一實例入口；第二次啟動只請既有實例顯示控制面板。"""
     arguments = list(sys.argv if argv is None else argv)
     parser = build_argument_parser()
     parsed, qt_arguments = parser.parse_known_args(arguments[1:])
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        request_existing_instance()
+        return 0
+    try:
+        return _run_application(arguments, parsed, qt_arguments)
+    finally:
+        guard.close()
+
+
+def _run_application(
+    arguments: list[str],
+    parsed: argparse.Namespace,
+    qt_arguments: list[str],
+) -> int:
 
     app = QApplication.instance()
     if app is None:
@@ -98,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         on_data_changed=bridge.data_changed.emit,
         on_notify=bridge.notified.emit,
         on_error=bridge.error.emit,
+        on_show_panel_requested=bridge.show_panel_requested.emit,
     )
 
     try:
@@ -128,6 +142,32 @@ def main(argv: list[str] | None = None) -> int:
     bridge.data_changed.connect(window.refresh)
     bridge.notified.connect(tray.notify)
     bridge.error.connect(handle_error)
+    bridge.show_panel_requested.connect(window.show_and_raise)
+
+    def sync_autostart_setting(
+        enabled: bool,
+        *,
+        force: bool = False,
+        notify_with_dialog: bool = False,
+    ) -> None:
+        try:
+            changed = sync_autostart(enabled, force=force)
+            if changed:
+                logger.info(
+                    "開機常駐 Startup 捷徑已同步（enabled=%s）",
+                    enabled,
+                )
+        except Exception as exc:
+            logger.exception("同步開機常駐設定失敗")
+            message = f"無法更新開機常駐捷徑：{type(exc).__name__}: {exc}"
+            if notify_with_dialog:
+                QMessageBox.warning(
+                    window,
+                    "無法更新開機常駐",
+                    message,
+                )
+            else:
+                tray.notify("app_error", message)
 
     def open_settings() -> None:
         dialog = SettingsDialog(
@@ -138,6 +178,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             logger.info("設定已儲存")
+            sync_autostart_setting(
+                runtime.get_config().autostart,
+                force=True,
+                notify_with_dialog=True,
+            )
             window.refresh()
 
     window.settings_requested.connect(open_settings)
@@ -206,6 +251,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     QTimer.singleShot(0, show_startup_photos_warning)
+    QTimer.singleShot(
+        0,
+        lambda: sync_autostart_setting(runtime.get_config().autostart),
+    )
     try:
         exit_code = app.exec()
     finally:
