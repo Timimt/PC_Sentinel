@@ -82,6 +82,11 @@ def _make_backend(tmp_path) -> FakeBackend:
     return backend
 
 
+def _show_event_day(window, year=2026, month=12, day=17) -> None:
+    """讓日期篩選器指向測試事件所在的日期。"""
+    window.delete_date_edit.setDate(QDate(year, month, day))
+
+
 def test_helpers_map_display_values():
     assert format_display_time("2026-12-17T10:00:00.000+08:00") == (
         "2026-12-17 10:00:00"
@@ -96,6 +101,7 @@ def test_panel_header_counts_and_event_table(qapp, tmp_path):
     backend = _make_backend(tmp_path)
     window = MainWindow(backend)
     try:
+        _show_event_day(window)
         window.refresh()
         assert "待命" in window.state_label.text()
         assert window.toggle_button.text() == "啟動哨兵"
@@ -135,6 +141,7 @@ def test_selecting_event_shows_at_most_50_thumbnails_and_foreground(qapp, tmp_pa
     backend = _make_backend(tmp_path)
     window = MainWindow(backend)
     try:
+        _show_event_day(window)
         window.refresh()
         window.events_table.selectRow(0)
         qapp.processEvents()
@@ -161,6 +168,57 @@ def test_selecting_event_shows_at_most_50_thumbnails_and_foreground(qapp, tmp_pa
         window.prepare_for_quit()
 
 
+def test_event_list_defaults_to_today_and_filters_by_selected_date(qapp, tmp_path):
+    today = QDate.currentDate()
+    yesterday = today.addDays(-1)
+    empty_day = today.addDays(-2)
+
+    def day_text(qdate: QDate) -> str:
+        return f"{qdate.year():04d}-{qdate.month():02d}-{qdate.day():02d}"
+
+    def event_row(event_id: str, qdate: QDate) -> dict:
+        day = day_text(qdate)
+        return {
+            "event_id": event_id,
+            "start_time": f"{day}T10:00:00.000+08:00",
+            "end_time": f"{day}T10:00:20.000+08:00",
+            "photo_count": 1,
+            "camera_status": "ok",
+            "end_reason": "manual_stop",
+        }
+
+    backend = FakeBackend(photos_root=tmp_path)
+    backend.events = [
+        event_row("evt-today", today),
+        event_row("evt-yesterday", yesterday),
+    ]
+    window = MainWindow(backend)
+    try:
+        window.refresh()
+        assert window.delete_date_edit.date() == today
+        assert window.event_date_edit is window.delete_date_edit
+        assert window.events_table.rowCount() == 1
+        assert day_text(today) in window.events_table.item(0, 0).text()
+
+        window.delete_date_edit.setDate(yesterday)
+        qapp.processEvents()
+        assert window.events_table.rowCount() == 1
+        assert day_text(yesterday) in window.events_table.item(0, 0).text()
+
+        window.today_button.click()
+        qapp.processEvents()
+        assert window.delete_date_edit.date() == today
+        assert window.events_table.rowCount() == 1
+        assert day_text(today) in window.events_table.item(0, 0).text()
+
+        window.delete_date_edit.setDate(empty_day)
+        qapp.processEvents()
+        assert window.events_table.rowCount() == 0
+        assert window.event_detail_title.text() == "請選擇事件"
+    finally:
+        window.prepare_for_quit()
+
+
 def test_missing_thumbnail_is_placeholder(qapp, tmp_path):
     backend = _make_backend(tmp_path)
     backend.photos["evt-1"] = [
@@ -175,6 +233,7 @@ def test_missing_thumbnail_is_placeholder(qapp, tmp_path):
     ]
     window = MainWindow(backend)
     try:
+        _show_event_day(window)
         window.refresh()
         window.events_table.selectRow(0)
         qapp.processEvents()
@@ -195,6 +254,7 @@ def test_clicking_thumbnail_opens_larger_preview_and_external_photo_app(
         open_url=lambda url: opened_urls.append(url) or True,
     )
     try:
+        _show_event_day(window)
         window.refresh()
         window.events_table.selectRow(0)
         qapp.processEvents()

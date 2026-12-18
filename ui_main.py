@@ -73,6 +73,13 @@ def format_display_time(value: Any) -> str:
         return str(value)
 
 
+def _event_day_key(value: Any) -> str:
+    """事件開始時間的本地日期字串（ISO 前 10 碼），用於日期篩選。"""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    return str(value or "")[:10]
+
+
 def _clock_time(value: Any) -> str:
     if isinstance(value, datetime):
         return value.strftime("%H:%M:%S")
@@ -225,7 +232,27 @@ class MainWindow(QMainWindow):
         left = QWidget(splitter)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.addWidget(QLabel("事件列表", left))
+
+        event_list_header = QWidget(left)
+        event_list_header_layout = QHBoxLayout(event_list_header)
+        event_list_header_layout.setContentsMargins(0, 0, 0, 0)
+        event_list_header_layout.addWidget(QLabel("事件列表", event_list_header))
+        event_list_header_layout.addSpacing(12)
+        event_list_header_layout.addWidget(QLabel("日期：", event_list_header))
+        self.delete_date_edit = QDateEdit(QDate.currentDate(), event_list_header)
+        self.delete_date_edit.setCalendarPopup(True)
+        self.delete_date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.delete_date_edit.setToolTip(
+            "選擇事件列表要顯示的日期（也會用於刪除某一天的照片）"
+        )
+        self.event_date_edit = self.delete_date_edit
+        self.today_button = QPushButton("今天", event_list_header)
+        self.today_button.clicked.connect(self._go_to_today)
+        event_list_header_layout.addWidget(self.delete_date_edit)
+        event_list_header_layout.addWidget(self.today_button)
+        event_list_header_layout.addStretch(1)
+        left_layout.addWidget(event_list_header)
+
         self.events_table = QTableWidget(0, 5, left)
         self.events_table.setHorizontalHeaderLabels(
             ["開始時間", "結束時間", "照片數", "攝影機狀態", "結束原因"]
@@ -249,15 +276,11 @@ class MainWindow(QMainWindow):
 
         photo_management = QHBoxLayout()
         photo_management.addWidget(QLabel("照片管理：", left))
-        self.delete_date_edit = QDateEdit(QDate.currentDate(), left)
-        self.delete_date_edit.setCalendarPopup(True)
-        self.delete_date_edit.setDisplayFormat("yyyy-MM-dd")
-        self.delete_date_edit.setToolTip("選擇要刪除照片的日期")
         self.delete_day_button = QPushButton("刪除這一天…", left)
+        self.delete_day_button.setToolTip("刪除上方所選日期的照片")
         self.delete_day_button.clicked.connect(self._on_delete_day_clicked)
         self.delete_all_button = QPushButton("刪除全部照片…", left)
         self.delete_all_button.clicked.connect(self._on_delete_all_clicked)
-        photo_management.addWidget(self.delete_date_edit)
         photo_management.addWidget(self.delete_day_button)
         photo_management.addWidget(self.delete_all_button)
         photo_management.addStretch(1)
@@ -318,6 +341,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 6)
+        self.delete_date_edit.dateChanged.connect(self._on_event_date_changed)
 
     # ------------------------------------------------------------------
     # 對外操作
@@ -348,6 +372,12 @@ class MainWindow(QMainWindow):
             events = list(self._backend.list_events())
         except Exception:
             events = []
+        selected_day = self.delete_date_edit.date().toString("yyyy-MM-dd")
+        events = [
+            event
+            for event in events
+            if _event_day_key(event.get("start_time")) == selected_day
+        ]
         self._populate_events(events)
 
     # ------------------------------------------------------------------
@@ -373,6 +403,16 @@ class MainWindow(QMainWindow):
             self._backend.arm()
         else:
             self._backend.stop()
+        self.refresh()
+
+    def _go_to_today(self, _checked: bool = False) -> None:
+        today = QDate.currentDate()
+        if self.delete_date_edit.date() == today:
+            self.refresh()
+        else:
+            self.delete_date_edit.setDate(today)
+
+    def _on_event_date_changed(self, _selected: QDate) -> None:
         self.refresh()
 
     # ------------------------------------------------------------------
