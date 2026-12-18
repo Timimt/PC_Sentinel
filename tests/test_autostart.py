@@ -80,6 +80,21 @@ def test_build_shortcut_spec_targets_pythonw_with_background(tmp_path):
     assert "--background" in script
 
 
+def test_frozen_shortcut_targets_bundled_exe_with_only_background_flag(
+    tmp_path, monkeypatch
+):
+    executable = tmp_path / "PC Sentinel" / "PC Sentinel.exe"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"MZ")
+    monkeypatch.setattr(autostart.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(autostart.sys, "executable", str(executable))
+    spec = build_shortcut_spec(startup_dir=tmp_path / "Startup")
+    assert spec.shortcut_path == tmp_path / "Startup" / SHORTCUT_NAME
+    assert spec.target == executable
+    assert spec.arguments == "--background"
+    assert spec.working_directory == executable.parent
+
+
 def test_create_shortcut_reports_powershell_failure(tmp_path):
     spec = build_shortcut_spec(
         project_root=tmp_path / "project",

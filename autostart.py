@@ -1,8 +1,9 @@
 """Windows 使用者的 Startup 捷徑管理（不需要管理員權限）。
 
 開始功能表的「啟動」資料夾是使用者層級的位置；不修改登錄檔或系統設定。
-捷徑以 pythonw.exe 啟動 ``main.py --background``，所以登入後只會看到
-系統匣圖示，不會跳出控制面板或 console 視窗。
+原始碼模式以 pythonw.exe 啟動 ``main.py --background``；打包後的 frozen exe
+則直接以自己加 ``--background`` 啟動，所以登入後只會看到系統匣圖示，
+不會跳出控制面板或 console 視窗。
 """
 
 from __future__ import annotations
@@ -70,10 +71,18 @@ def build_shortcut_spec(
     startup_dir: Path | None = None,
     pythonw: Path | None = None,
 ) -> ShortcutSpec:
+    folder = Path(startup_dir) if startup_dir is not None else startup_folder()
+    if getattr(sys, "frozen", False) and project_root is None and pythonw is None:
+        executable = Path(sys.executable)
+        return ShortcutSpec(
+            shortcut_path=folder / SHORTCUT_NAME,
+            target=executable,
+            arguments="--background",
+            working_directory=executable.parent,
+        )
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
     entry_point = root / "main.py"
     target = Path(pythonw) if pythonw is not None else default_pythonw(root)
-    folder = Path(startup_dir) if startup_dir is not None else startup_folder()
     return ShortcutSpec(
         shortcut_path=folder / SHORTCUT_NAME,
         target=target,

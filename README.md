@@ -7,6 +7,22 @@ SQLite。程式不連網，也不記錄按鍵內容、剪貼簿、麥克風或�
 
 > 請只在你有權監控的電腦上使用，並遵守當地法律與設備使用者的隱私權。
 
+## 直接使用（Windows 可攜式版）
+
+不想安裝 Python 的人請使用維護者提供的 `PC_Sentinel-Windows-x64-portable.zip`
+（可放在 GitHub Releases 或檔案分享空間）：
+
+1. 下載後**先解壓縮整個 ZIP** 到任意資料夾（不要在壓縮檔內直接執行）。
+2. 雙擊 `PC Sentinel` 資料夾內的 **`PC Sentinel.exe`**。
+3. 這個建置沒有數位簽章；若 Windows SmartScreen 顯示警告，請選
+   「更多資訊」→「仍要執行」。請只從你信任的來源下載。
+4. 不需要安裝 Python、Qt 或 OpenCV。第一次啟動後可在「設定」調整攝影機、
+   快捷鍵、保存期限等；預設登入後會用 Startup 捷徑自動常駐系統匣。
+5. 如果之後移動了資料夾，請手動再執行一次 exe，它會更新 Startup 捷徑。
+6. 設定、資料庫、照片與日誌都放在 `%LOCALAPPDATA%\PC_Sentinel`。
+
+ZIP 內附 `使用說明.txt` 與 `README.md`。可攜式版一樣不連網；請參閱下方「隱私與硬性界線」。
+
 ## 功能特色
 
 - 系統匣常駐：灰／綠／紅／黃四種狀態，單擊延遲 300 毫秒切換、雙擊開啟面板、
@@ -29,7 +45,8 @@ SQLite。程式不連網，也不記錄按鍵內容、剪貼簿、麥克風或�
 ## 系統需求
 
 - Windows 11（x64）
-- Python 3.14（本專案以 **3.14.7** 實測）
+- 可攜式版：不需要安裝 Python
+- 從原始碼執行：Python 3.14（本專案以 **3.14.7** 實測）
 - 可用的網路攝影機（硬體測試使用 ACER FHD，攝影機索引 0）
 - 本專案實測套件版本：
   - PySide6 6.12.1
@@ -52,6 +69,22 @@ python -m venv .venv
 ```
 
 若電腦同時安裝多個 Python，請以 Python 3.14 建立 `.venv`。
+
+### 建立可攜式版本（開發者）
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+.\.venv\Scripts\python.exe build_windows.py
+```
+
+建置會使用 PyInstaller 的 `--onedir --windowed`，輸出：
+
+- `dist\PC Sentinel\PC Sentinel.exe`（可執行目錄）
+- `dist\PC_Sentinel-Windows-x64-portable.zip`（要分享給其他人的整包；請解壓縮後執行）
+
+打包後的 `PC Sentinel.exe` 會以自己作為 Startup 捷徑目標（參數
+`--background`），不再需要 `.venv` 或系統 Python。建置產物與 `.build` 都在
+`.gitignore` 中，不進入原始碼提交。
 
 ## 啟動與操作
 
@@ -218,9 +251,10 @@ cd C:\Users\Timimt\PC_Sentinel
   成功註冊後，同一個訊息執行緒的 Raw Input 視窗會同步啟用快捷鍵按鍵過濾；
   停用或註冊失敗時會清掉過濾。
 - **開機常駐**：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\PC Sentinel.lnk`
-  指向啟動 PC Sentinel 時所用 Python 解譯器同資料夾的 `pythonw.exe`
-  （系統 Python 或 `.venv` 皆可），參數為 `main.py --background`。
-  每次啟動或儲存設定時會重新同步，停用設定只會移除這個捷徑。
+  原始碼模式指向啟動時所用 Python 同資料夾的 `pythonw.exe`（系統 Python 或
+  `.venv` 皆可），參數為 `main.py --background`；打包版則直接指向
+  `PC Sentinel.exe`，參數為 `--background`。每次啟動或儲存設定時會重新同步，
+  停用設定只會移除這個捷徑。
 
 ## 已知限制
 
@@ -280,6 +314,8 @@ SQLite 使用 WAL 模式與單一寫入執行緒；時間以含時區的 ISO 860
 | `ui_settings.py` | 設定頁與路徑警告確認。 |
 | `autostart.py` | 使用者 Startup 捷徑建立／移除。 |
 | `single_instance.py` | named mutex 與第二次啟動的喚回訊息。 |
+| `build_windows.py` | PyInstaller 建置 Windows onedir 可攜式版並建立 ZIP。 |
+| `requirements-build.txt` | 建置工具（PyInstaller）的固定版本。 |
 | `config.py`、`clock.py` | 設定讀寫／時鐘抽象。 |
 | `camera_test.py`、`phase3_probe.py` | 硬體／Win32 手動探測腳本（會使用真實攝影機或桌面輸入，非自動測試）。 |
 | `tests/` | 單元與整合測試。 |
@@ -292,7 +328,7 @@ SQLite 使用 WAL 模式與單一寫入執行緒；時間以含時區的 ISO 860
 .\.venv\Scripts\python.exe -W error -m pytest -q
 ```
 
-目前全套為 **158 passed**。測試全部使用假時鐘、假輸入、假攝影機與 Qt offscreen，
+目前全套為 **159 passed**。測試全部使用假時鐘、假輸入、假攝影機與 Qt offscreen，
 不會開啟硬體攝影機，也不會用模擬鍵盤／滑鼠觸發真實事件。涵蓋：
 
 - 時鐘、設定驗證、事件引擎完整狀態機。
@@ -308,6 +344,7 @@ SQLite 使用 WAL 模式與單一寫入執行緒；時間以含時區的 ISO 860
   `.venv` 套件的啟動方式。
 - 已註冊快捷鍵的修飾鍵與主鍵過濾、與快捷鍵無關的按鍵仍算有效操作。
 - 事件列表依選定日期篩選（預設今天）、「今天」按鈕與空日期顯示。
+- 打包版（frozen）Startup 目標使用 exe 本身且只帶 `--background`。
 
 手動硬體探測需在已解鎖的一般 Windows 桌面執行，且 `camera_test.py` 會開啟攝影機；
 請先確認可以開啟攝影機再執行。實機測試結果與同意接受的解析度例外見

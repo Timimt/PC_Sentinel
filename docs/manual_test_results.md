@@ -284,3 +284,28 @@
   原本選取事件與縮圖的測試改為先把日期欄設到測試事件日期。
 - 全套測試：158 passed；加上 `-W error` 亦為 158 passed。
 - 已以 WMI 獨立背景實例重啟（PID 4448，12:21:19 啟動）；使用者確認「足夠了 正確」。
+
+## 可攜式 exe 建置與驗證
+
+- 日期：2026-12-18（Asia/Taipei）
+- 建置工具：PyInstaller 6.22.3（`requirements-build.txt`）、Python 3.14.7；
+  `build_windows.py` 使用 `--onedir --windowed`，不包入設定、資料庫或使用者資料。
+- 產物：
+  - `dist\PC Sentinel\PC Sentinel.exe`（資料夾約 272 MB）
+  - `dist\PC_Sentinel-Windows-x64-portable.zip`（約 106.6 MB；解壓縮後執行）
+  - ZIP 內含 exe、`_internal`、`README.md` 與 `使用說明.txt`。
+- 打包模式的 Startup 捷徑邏輯已加入單元測試：目標是 `PC Sentinel.exe` 本身，
+  參數只有 `--background`，工作資料夾是 exe 所在資料夾。
+- 實際解壓縮 ZIP 到暫存資料夾，設定獨立的 `LOCALAPPDATA`、`APPDATA`、
+  `USERPROFILE` 後以 Medium 的系統 Python 啟動 `PC Sentinel.exe --background`：
+  - 程序存活至少 8 秒，日誌顯示 `PC Sentinel 啟動（background=True）`。
+  - `%LOCALAPPDATA%\PC_Sentinel\Logs\application.log` 與
+    `Database\sentinel.db` 都成功建立。
+  - 暫存 APPDATA 的 Startup 捷徑建立成功，目標為暫存位置中的
+    `PC Sentinel.exe`，Arguments 為 `--background`。
+  - 隨後終止測試程序並刪除暫存測試資料夾；沒有寫入正式使用者的設定或照片。
+- 未在另一台沒有 Python 的電腦上實際測試，也沒有用打包版再次開啟硬體攝影機；
+  套件匯入、Qt windows 平台、runtime、Storage 與 Startup 同步已在同一台機器驗證。
+- 沒有程式碼簽章：別人下載後 SmartScreen 可能警告；README 與 `使用說明.txt`
+  已說明「更多資訊 → 仍要執行」與只從信任來源下載。
+- 全套測試：159 passed；加上 `-W error` 亦為 159 passed。
