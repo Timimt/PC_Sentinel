@@ -9,6 +9,8 @@ SQLite。程式不連網，也不記錄按鍵內容、剪貼簿、麥克風或�
 
 ## 直接使用（Windows 可攜式版）
 
+下載：[PC Sentinel v1.0.0（Windows 可攜式版）](https://github.com/Timimt/PC_Sentinel/releases/tag/v1.0.0)
+
 不想安裝 Python 的人請使用維護者提供的 `PC_Sentinel-Windows-x64-portable.zip`
 （可放在 GitHub Releases 或檔案分享空間）：
 
