@@ -62,6 +62,11 @@ END_REASON_DISPLAY = {
     "crash_recovered": "異常復原",
     "app_exit": "程式結束",
 }
+EXTERNAL_DEVICE_ACTION_DISPLAY = {
+    "external_device_attached": "接入",
+    "external_device_detached": "斷開",
+    "external_device_input": "輸入",
+}
 EXTERNAL_DEVICE_ROW_COLOR = QColor(220, 0, 0)
 
 
@@ -264,13 +269,13 @@ class MainWindow(QMainWindow):
                 "照片數",
                 "攝影機狀態",
                 "結束原因",
-                "外接設備輸入",
+                "外接設備",
             ]
         )
         external_header = self.events_table.horizontalHeaderItem(5)
         if external_header is not None:
             external_header.setToolTip(
-                "紅字表示事件期間有開啟哨兵後才接入的鍵盤或滑鼠輸入"
+                "紅字表示事件期間有外接裝置接入、斷開或新裝置輸入"
             )
         self.events_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -287,7 +292,26 @@ class MainWindow(QMainWindow):
         self.events_table.itemSelectionChanged.connect(
             self._on_event_selection_changed
         )
-        left_layout.addWidget(self.events_table, 1)
+        left_layout.addWidget(self.events_table, 2)
+
+        self.external_device_label = QLabel("外接設備紀錄（所選日期）", left)
+        left_layout.addWidget(self.external_device_label)
+        self.external_device_table = QTableWidget(0, 3, left)
+        self.external_device_table.setHorizontalHeaderLabels(
+            ["時間", "動作", "裝置"]
+        )
+        self.external_device_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.external_device_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.external_device_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.external_device_table.verticalHeader().setVisible(False)
+        self.external_device_table.horizontalHeader().setStretchLastSection(True)
+        left_layout.addWidget(self.external_device_table, 1)
 
         photo_management = QHBoxLayout()
         photo_management.addWidget(QLabel("照片管理：", left))
@@ -394,6 +418,7 @@ class MainWindow(QMainWindow):
             if _event_day_key(event.get("start_time")) == selected_day
         ]
         self._populate_events(events)
+        self._populate_external_device_activity(selected_day)
 
     # ------------------------------------------------------------------
     # 狀態與按鈕
@@ -561,7 +586,7 @@ class MainWindow(QMainWindow):
             table.setRowCount(0)
             for row, event in enumerate(self._events):
                 table.insertRow(row)
-                external_input = bool(event.get("external_device_input"))
+                external_activity = bool(event.get("external_device_activity"))
                 values = [
                     format_display_time(event.get("start_time")),
                     format_display_time(event.get("end_time")),
@@ -572,7 +597,7 @@ class MainWindow(QMainWindow):
                     END_REASON_DISPLAY.get(
                         event.get("end_reason"), str(event.get("end_reason") or "—")
                     ),
-                    "有" if external_input else "—",
+                    "有" if external_activity else "—",
                 ]
                 for column, text in enumerate(values):
                     item = QTableWidgetItem(text)
@@ -584,11 +609,11 @@ class MainWindow(QMainWindow):
                         item.setData(
                             Qt.ItemDataRole.UserRole, event.get("event_id")
                         )
-                    if external_input:
+                    if external_activity:
                         item.setForeground(QBrush(EXTERNAL_DEVICE_ROW_COLOR))
                         if column == 5:
                             item.setToolTip(
-                                "此事件期間有開啟哨兵後才接入的鍵盤或滑鼠輸入"
+                                "此事件期間有外接裝置接入、斷開或新裝置輸入"
                             )
                     table.setItem(row, column, item)
                 if event.get("event_id") == selected_id:
@@ -619,6 +644,43 @@ class MainWindow(QMainWindow):
             self._load_event_detail(selected_id)
         else:
             self._clear_detail()
+
+    def _populate_external_device_activity(self, selected_day: str) -> None:
+        try:
+            activities = list(
+                self._backend.list_external_device_activity(selected_day)
+            )
+        except Exception:
+            activities = []
+        table = self.external_device_table
+        blocker = QSignalBlocker(table)
+        try:
+            table.setRowCount(len(activities))
+            for row, activity in enumerate(activities):
+                kind = str(activity.get("kind") or "")
+                values = [
+                    format_display_time(activity.get("ts")),
+                    EXTERNAL_DEVICE_ACTION_DISPLAY.get(kind, kind or "—"),
+                    activity.get("detail") or "（未記錄裝置）",
+                ]
+                for column, text in enumerate(values):
+                    table.setItem(row, column, QTableWidgetItem(str(text)))
+            metrics = table.fontMetrics()
+            for column in range(table.columnCount()):
+                header_item = table.horizontalHeaderItem(column)
+                widest = metrics.horizontalAdvance(
+                    header_item.text() if header_item is not None else ""
+                )
+                for row in range(table.rowCount()):
+                    cell = table.item(row, column)
+                    if cell is not None:
+                        widest = max(widest, metrics.horizontalAdvance(cell.text()))
+                table.setColumnWidth(column, widest + 28)
+        finally:
+            del blocker
+        self.external_device_label.setText(
+            f"外接設備紀錄（所選日期，{len(activities)} 筆）"
+        )
 
     def _on_event_selection_changed(self) -> None:
         row = self.events_table.currentRow()

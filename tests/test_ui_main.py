@@ -39,6 +39,7 @@ def _make_backend(tmp_path) -> FakeBackend:
             "camera_status": "ok",
             "end_reason": "inactive_timeout",
             "external_device_input": 0,
+            "external_device_activity": 0,
         },
         {
             "event_id": "evt-2",
@@ -48,6 +49,7 @@ def _make_backend(tmp_path) -> FakeBackend:
             "camera_status": "failed",
             "end_reason": None,
             "external_device_input": 1,
+            "external_device_activity": 1,
         },
     ]
     _make_image(tmp_path / "Photos" / "sample.png")
@@ -79,6 +81,22 @@ def _make_backend(tmp_path) -> FakeBackend:
             "kind": "foreground_change",
             "process_name": "notepad.exe",
             "window_title": None,
+        },
+    ]
+    backend.external_device_activity = [
+        {
+            "id": 1,
+            "event_id": "evt-2",
+            "ts": "2026-12-17T11:00:05.000+08:00",
+            "kind": "external_device_attached",
+            "detail": "USB 隨身碟（USBSTOR）",
+        },
+        {
+            "id": 2,
+            "event_id": None,
+            "ts": "2026-12-17T12:00:00.000+08:00",
+            "kind": "external_device_detached",
+            "detail": "滑鼠（Mouse）",
         },
     ]
     return backend
@@ -120,7 +138,7 @@ def test_panel_header_counts_and_event_table(qapp, tmp_path):
             "照片數",
             "攝影機狀態",
             "結束原因",
-            "外接設備輸入",
+            "外接設備",
         ]
         row0 = [
             window.events_table.item(0, column).text() for column in range(6)
@@ -146,6 +164,15 @@ def test_panel_header_counts_and_event_table(qapp, tmp_path):
             assert window.events_table.item(0, column).foreground().style() == (
                 Qt.BrushStyle.NoBrush
             )
+        assert window.external_device_table.rowCount() == 2
+        assert window.external_device_table.item(0, 0).text() == (
+            "2026-12-17 11:00:05"
+        )
+        assert window.external_device_table.item(0, 1).text() == "接入"
+        assert "USB 隨身碟" in window.external_device_table.item(0, 2).text()
+        assert window.external_device_table.item(1, 1).text() == "斷開"
+        assert "滑鼠" in window.external_device_table.item(1, 2).text()
+        assert "2 筆" in window.external_device_label.text()
         assert window._selected_event_id is None
         assert window.event_detail_title.text() == "請選擇事件"
         assert window.photos_list.count() == 0

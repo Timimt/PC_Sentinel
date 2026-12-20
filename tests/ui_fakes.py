@@ -28,6 +28,7 @@ class FakeBackend:
         self.events: list[dict[str, Any]] = []
         self.photos: dict[str, list[dict[str, Any]]] = {}
         self.foreground: dict[str, list[dict[str, Any]]] = {}
+        self.external_device_activity: list[dict[str, Any]] = []
 
     def arm(self) -> None:
         self.arm_calls += 1
@@ -54,6 +55,17 @@ class FakeBackend:
 
     def list_foreground_activity(self, event_id: str) -> list[dict[str, Any]]:
         return [dict(row) for row in self.foreground.get(event_id, [])]
+
+    def list_external_device_activity(
+        self,
+        local_date: date | str,
+    ) -> list[dict[str, Any]]:
+        day = self._as_date(local_date).isoformat()
+        return [
+            dict(row)
+            for row in self.external_device_activity
+            if str(row.get("ts") or "")[:10] == day
+        ]
 
     def resolve_photo_path(self, file_path: str | Path) -> Path:
         path = Path(file_path)

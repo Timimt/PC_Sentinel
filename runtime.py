@@ -26,6 +26,15 @@ from camera import (
     CaptureFactory,
     event_folder_path,
 )
+from device_watch import (
+    EXTERNAL_DEVICE_ACTIVITY_KINDS,
+    EXTERNAL_DEVICE_ATTACHED_KIND,
+    EXTERNAL_DEVICE_DETACHED_KIND,
+    EXTERNAL_DEVICE_INPUT_KIND,
+    get_pnp_device_label,
+    list_pnp_device_ids,
+    list_pnp_devices,
+)
 from clock import Clock, SystemClock, parse_iso8601, to_iso8601
 from config import AppConfig, ConfigStore
 from event_engine import (
@@ -77,6 +86,7 @@ from storage import Storage
 logger = logging.getLogger("pc_sentinel.runtime")
 
 TICK_INTERVAL_SECONDS = 0.5
+PNP_POLL_INTERVAL_SECONDS = 1.0
 
 # Raw Input 的滑鼠滾輪也是有效輸入；統計上併入 mouse_click_count。
 RAW_TO_INPUT_KIND = {
@@ -262,6 +272,7 @@ class SentinelRuntime:
         enable_win32: bool = True,
         enable_raw_input: bool = True,
         raw_input_device_provider: Callable[[], frozenset[str]] | None = None,
+        pnp_monitor: bool | None = None,
         on_state_changed: Callable[[SentinelState], None] | None = None,
         on_data_changed: Callable[[], None] | None = None,
         on_notify: Callable[[str, str], None] | None = None,
@@ -286,6 +297,10 @@ class SentinelRuntime:
         self._input_device_baseline_available = False
         self._reported_external_event_id: str | None = None
         self._reported_external_device_paths: set[str] = set()
+        self._enable_pnp_monitor = enable_win32 if pnp_monitor is None else bool(pnp_monitor)
+        self._pnp_devices: dict[str, str] = {}
+        self._pnp_devices_available = False
+        self._pnp_poll_next = 0.0
         self._on_state_changed = on_state_changed
         self._on_data_changed = on_data_changed
         self._on_notify = on_notify
@@ -618,6 +633,77 @@ class SentinelRuntime:
             event.device_path not in self._input_device_baseline
         )
 
+    def _capture_pnp_device_baseline(self, now: float) -> None:
+        self._pnp_devices = {}
+        self._pnp_devices_available = False
+        self._pnp_poll_next = 0.0
+        if not self._enable_pnp_monitor:
+            return
+        try:
+            self._pnp_devices = dict(list_pnp_devices())
+            self._pnp_devices_available = True
+        except Exception as exc:
+            logger.warning(
+                "無法讀取開啟前的 PnP 裝置清單：%s", type(exc).__name__
+            )
+            return
+        self._pnp_poll_next = now + PNP_POLL_INTERVAL_SECONDS
+
+    def _poll_pnp_devices(self, now: float) -> None:
+        engine = self._engine
+        if engine is None or not self._pnp_devices_available:
+            return
+        try:
+            current_ids = list_pnp_device_ids()
+        except Exception as exc:
+            logger.warning("輪詢 PnP 裝置失敗：%s", type(exc).__name__)
+            return
+
+        previous = self._pnp_devices
+        current: dict[str, str] = {}
+        for instance_id in current_ids:
+            label = previous.get(instance_id)
+            if label is None:
+                try:
+                    label = get_pnp_device_label(instance_id)
+                except Exception as exc:
+                    logger.warning(
+                        "讀取 PnP 裝置名稱失敗：%s", type(exc).__name__
+                    )
+                    label = instance_id[:180]
+            current[instance_id] = label
+
+        event = engine.current_event
+        event_id = (
+            event.event_id
+            if event is not None
+            and engine.state in (SentinelState.CAPTURING, SentinelState.ERROR)
+            else None
+        )
+        timestamp = self.clock.now()
+        actions: list[WriteActivity] = []
+        for instance_id in sorted(current_ids - previous.keys()):
+            actions.append(
+                WriteActivity(
+                    event_id=event_id,
+                    timestamp=timestamp,
+                    kind=EXTERNAL_DEVICE_ATTACHED_KIND,
+                    detail=current[instance_id],
+                )
+            )
+        for instance_id in sorted(previous.keys() - current_ids):
+            actions.append(
+                WriteActivity(
+                    event_id=event_id,
+                    timestamp=timestamp,
+                    kind=EXTERNAL_DEVICE_DETACHED_KIND,
+                    detail=previous[instance_id],
+                )
+            )
+        self._pnp_devices = current
+        if actions:
+            self._dispatch_actions(actions)
+
     # ------------------------------------------------------------------
     # 設定與查詢（Qt 主執行緒）
     # ------------------------------------------------------------------
@@ -681,6 +767,12 @@ class SentinelRuntime:
             event_id=event_id,
             kind="foreground_change",
         )
+
+    def list_external_device_activity(
+        self,
+        local_date: date | str,
+    ) -> list[dict[str, Any]]:
+        return self._require_storage().list_external_device_activity(local_date)
 
     def count_active_photos_for_date(self, local_date: date | str) -> int:
         return _count_active_photos_for_date(
@@ -785,12 +877,30 @@ class SentinelRuntime:
             while True:
                 self._maybe_daily_cleanup()
                 now = self.clock.monotonic()
+                if (
+                    self._pnp_devices_available
+                    and engine.state is not SentinelState.IDLE
+                    and now >= self._pnp_poll_next
+                ):
+                    self._poll_pnp_devices(now)
+                    self._pnp_poll_next = (
+                        self.clock.monotonic() + PNP_POLL_INTERVAL_SECONDS
+                    )
+                    now = self.clock.monotonic()
                 if now >= next_tick:
                     self._dispatch_actions(engine.tick(now))
                     self._sync_state()
                     next_tick = now + TICK_INTERVAL_SECONDS
                     now = self.clock.monotonic()
                 timeout = max(0.0, next_tick - now)
+                if (
+                    self._pnp_devices_available
+                    and engine.state is not SentinelState.IDLE
+                ):
+                    timeout = min(
+                        timeout,
+                        max(0.0, self._pnp_poll_next - now),
+                    )
                 try:
                     item = self._inbox.get(timeout=timeout)
                 except queue.Empty:
@@ -846,12 +956,14 @@ class SentinelRuntime:
             if tag == "arm":
                 if engine.state is SentinelState.IDLE:
                     self._capture_input_device_baseline()
+                    self._capture_pnp_device_baseline(now)
                 actions = engine.arm(now)
             elif tag == "stop":
                 actions = engine.stop(now)
             elif tag == "toggle_hotkey":
                 if engine.state is SentinelState.IDLE:
                     self._capture_input_device_baseline()
+                    self._capture_pnp_device_baseline(now)
                     actions = engine.arm(now)
                 else:
                     actions = engine.stop(now)
@@ -944,7 +1056,7 @@ class SentinelRuntime:
                         WriteActivity(
                             event_id=event_id,
                             timestamp=self.clock.now(),
-                            kind="external_device_input",
+                            kind=EXTERNAL_DEVICE_INPUT_KIND,
                             detail=f"開啟哨兵後才接入的{device_type}輸入",
                         )
                     )
@@ -1039,6 +1151,8 @@ class SentinelRuntime:
                 window_title=action.window_title,
                 detail=action.detail,
             )
+            if action.kind in EXTERNAL_DEVICE_ACTIVITY_KINDS:
+                self._emit_data_changed()
         elif isinstance(action, WriteInputBucket):
             assert storage is not None
             storage.upsert_input_bucket(

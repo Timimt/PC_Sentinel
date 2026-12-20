@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import numpy as np
 
 import power_session
+import runtime as runtime_module
 from config import ConfigStore
 from event_engine import (
     DISK_LOW_THRESHOLD_BYTES,
@@ -450,5 +451,90 @@ def test_runtime_flags_input_from_device_added_after_arming(tmp_path, monkeypatc
         ]
         events = runtime.list_events()
         assert events[0]["external_device_input"] == 1
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_logs_pnp_device_attach_and_detach(tmp_path, monkeypatch):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    monkeypatch.setattr(power_session, "set_keep_awake", lambda _enabled: 1)
+    monkeypatch.setattr(
+        "runtime.current_foreground_change",
+        lambda: ForegroundChange(404, "notepad.exe", "Test Note"),
+    )
+    monkeypatch.setattr(runtime_module, "PNP_POLL_INTERVAL_SECONDS", 0.05)
+    current_devices = {"device-existing": "既有裝置（ACPI）"}
+    monkeypatch.setattr(
+        runtime_module,
+        "list_pnp_devices",
+        lambda: dict(current_devices),
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "list_pnp_device_ids",
+        lambda: frozenset(current_devices),
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "get_pnp_device_label",
+        lambda instance_id: {"device-usb": "USB 隨身碟（USBSTOR）"}.get(
+            instance_id, instance_id
+        ),
+    )
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        capture_factory=lambda _index, _backend: SlowFakeCapture(),
+        enable_win32=False,
+        pnp_monitor=True,
+        raw_input_device_provider=lambda: frozenset(),
+    )
+    try:
+        runtime.start()
+        storage = runtime._require_storage()
+        runtime.arm()
+        assert _wait_until(lambda: runtime.state is SentinelState.ARMED)
+        time.sleep(1.05)
+        runtime.inject_raw_input(RawInputKind.KEY_DOWN)
+        assert _wait_until(lambda: runtime.state is SentinelState.CAPTURING)
+        assert _wait_until(lambda: len(runtime.list_events()) == 1)
+        event_id = runtime.list_events()[0]["event_id"]
+        assert storage.list_activity(kind="external_device_attached") == []
+
+        current_devices["device-usb"] = "USB 隨身碟（USBSTOR）"
+        assert _wait_until(
+            lambda: len(storage.list_activity(kind="external_device_attached")) == 1
+        )
+        attached = storage.list_activity(kind="external_device_attached")[0]
+        assert attached["event_id"] == event_id
+        assert attached["detail"] == "USB 隨身碟（USBSTOR）"
+        assert runtime.list_events()[0]["external_device_activity"] == 1
+
+        del current_devices["device-usb"]
+        del current_devices["device-existing"]
+        assert _wait_until(
+            lambda: len(storage.list_activity(kind="external_device_detached")) == 2
+        )
+        detached = {
+            row["detail"]: row
+            for row in storage.list_activity(kind="external_device_detached")
+        }
+        assert set(detached) == {"USB 隨身碟（USBSTOR）", "既有裝置（ACPI）"}
+        assert all(row["event_id"] == event_id for row in detached.values())
+        runtime.stop()
+        assert _wait_until(lambda: runtime.state is SentinelState.IDLE)
+
+        event = runtime.list_events()[0]
+        assert event["external_device_activity"] == 1
+        assert event["external_device_input"] == 0
+        same_day = runtime.list_external_device_activity(
+            runtime.clock.now().date()
+        )
+        assert [row["kind"] for row in same_day] == [
+            "external_device_attached",
+            "external_device_detached",
+            "external_device_detached",
+        ]
     finally:
         runtime.shutdown()

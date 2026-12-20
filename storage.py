@@ -507,6 +507,15 @@ class Storage:
                     WHERE activity_log.event_id = events.event_id
                       AND activity_log.kind = 'external_device_input'
                 ) AS external_device_input
+                , EXISTS(
+                    SELECT 1 FROM activity_log
+                    WHERE activity_log.event_id = events.event_id
+                      AND activity_log.kind IN (
+                          'external_device_attached',
+                          'external_device_detached',
+                          'external_device_input'
+                      )
+                ) AS external_device_activity
             FROM events
         """
 
@@ -585,6 +594,37 @@ class Storage:
             else:
                 params_with_limit = params
             return self._rows(conn.execute(sql, params_with_limit))
+
+        return self._call(job)
+
+    def list_external_device_activity(
+        self,
+        local_date: date | str | None = None,
+    ) -> list[dict[str, Any]]:
+        """外接裝置接入、斷開或新裝置輸入的活動，依時間排序。"""
+        conditions = [
+            "kind IN ('external_device_attached', "
+            "'external_device_detached', 'external_device_input')"
+        ]
+        params: list[Any] = []
+        if local_date is not None:
+            day = (
+                local_date.isoformat()
+                if isinstance(local_date, date)
+                else str(local_date)
+            )
+            conditions.append("substr(ts, 1, 10) = ?")
+            params.append(day)
+        where_clause = " AND ".join(conditions)
+
+        def job(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            return self._rows(
+                conn.execute(
+                    "SELECT * FROM activity_log "
+                    f"WHERE {where_clause} ORDER BY ts ASC, id ASC",
+                    params,
+                )
+            )
 
         return self._call(job)
 

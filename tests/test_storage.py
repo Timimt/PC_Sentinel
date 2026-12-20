@@ -277,7 +277,14 @@ def test_list_events_flags_external_device_input(tmp_path):
     storage = Storage(tmp_path / "sentinel.db")
     try:
         storage.create_event("evt-external", T0, "Photos/2026-12-16/Event_external")
-        assert storage.list_events()[0]["external_device_input"] == 0
+        storage.create_event(
+            "evt-attached",
+            T0 + timedelta(minutes=5),
+            "Photos/2026-12-16/Event_attached",
+        )
+        initial = {event["event_id"]: event for event in storage.list_events()}
+        assert initial["evt-external"]["external_device_input"] == 0
+        assert initial["evt-external"]["external_device_activity"] == 0
 
         storage.add_activity(
             T0,
@@ -285,9 +292,37 @@ def test_list_events_flags_external_device_input(tmp_path):
             event_id="evt-external",
             detail="開啟哨兵後才接入的鍵盤輸入",
         )
-        events = storage.list_events()
-        assert events[0]["external_device_input"] == 1
-        assert storage.list_events(limit=1, offset=0)[0]["external_device_input"] == 1
+        storage.add_activity(
+            T0,
+            "external_device_attached",
+            event_id="evt-attached",
+            detail="USB 隨身碟（USBSTOR）",
+        )
+        storage.add_activity(
+            T0 + timedelta(days=1),
+            "external_device_detached",
+            event_id=None,
+            detail="滑鼠（Mouse）",
+        )
+        events = {event["event_id"]: event for event in storage.list_events()}
+        assert events["evt-external"]["external_device_input"] == 1
+        assert events["evt-external"]["external_device_activity"] == 1
+        assert events["evt-attached"]["external_device_input"] == 0
+        assert events["evt-attached"]["external_device_activity"] == 1
+        assert (
+            storage.list_events(limit=1, offset=0)[0]["external_device_activity"]
+            == 1
+        )
+
+        same_day = storage.list_external_device_activity(T0.date())
+        assert [row["kind"] for row in same_day] == [
+            "external_device_input",
+            "external_device_attached",
+        ]
+        assert [row["detail"] for row in same_day] == [
+            "開啟哨兵後才接入的鍵盤輸入",
+            "USB 隨身碟（USBSTOR）",
+        ]
     finally:
         storage.close()
 
