@@ -1,4 +1,6 @@
 PySide6==6.12.1
 opencv-python==5.1.0.95
 numpy==2.5.5
+winrt-runtime==4.2.1
+winrt-Windows.Security.Credentials.UI==4!10.0.28000.3231
 pytest==9.2.0

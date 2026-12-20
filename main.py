@@ -23,6 +23,7 @@ from event_engine import SentinelState
 from runtime import SentinelRuntime
 from single_instance import SingleInstanceGuard, request_existing_instance
 from tray import TrayController, make_state_icon
+from ui_auth import PanelAccessController
 from ui_main import MainWindow
 from ui_settings import SettingsDialog
 
@@ -143,12 +144,21 @@ def _run_application(
         logger.error("執行期錯誤：%s", message)
         tray.notify("app_error", f"發生錯誤：{message}")
 
+    def notify_panel_access(message: str) -> None:
+        tray.notify("panel_auth", message)
+
+    panel_access = PanelAccessController(
+        window,
+        notify=notify_panel_access,
+        parent=window,
+    )
+
     bridge.state_changed.connect(tray.update_state)
     bridge.state_changed.connect(lambda _state: window.refresh())
     bridge.data_changed.connect(window.refresh)
     bridge.notified.connect(tray.notify)
     bridge.error.connect(handle_error)
-    bridge.show_panel_requested.connect(window.show_and_raise)
+    bridge.show_panel_requested.connect(panel_access.request_open)
 
     def sync_autostart_setting(
         enabled: bool,
@@ -223,7 +233,7 @@ def _run_application(
         app.quit()
 
     tray.quit_requested.connect(request_quit)
-    tray.open_panel_requested.connect(window.show_and_raise)
+    tray.open_panel_requested.connect(panel_access.request_open)
     app.aboutToQuit.connect(shutdown_runtime_once)
 
     # 先接好 Qt 訊號再啟動執行期，才知道啟動時發生的異常復原／磁碟不足通知。
@@ -241,7 +251,7 @@ def _run_application(
         return 1
 
     if not parsed.background:
-        window.show_and_raise()
+        panel_access.request_open()
 
     def show_startup_photos_warning() -> None:
         try:

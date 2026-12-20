@@ -16,6 +16,7 @@ Raw Input 與前景視窗事件判斷是否有實際操作；事件期間定時�
   秒數拍一張。
 - 控制面板：顯示目前狀態、今日事件數／照片數；可切換日期查看當天事件、照片縮圖
   與前景視窗紀錄。單擊縮圖可放大，或用 Windows 相片應用程式開啟。
+- Windows Hello 保護：每次重新開啟控制面板前都要驗證身分（臉部、指紋或 PIN）。
 - 照片管理：可刪除所選日期的照片或全部照片，兩者都有兩段式確認；事件與活動
   紀錄會保留。
 - 設定頁：攝影機索引、拍攝間隔、無輸入結束時間、每日上限、保存期限、是否記錄
@@ -30,6 +31,7 @@ Raw Input 與前景視窗事件判斷是否有實際操作；事件期間定時�
 - 從原始碼執行：Python 3.14
 - 相依套件：見 `requirements.txt`
 - 可用的網路攝影機
+- 已設定的 Windows Hello（開啟控制面板時需要）
 - 以一般使用者權限啟動；不需要管理員權限
 
 ## 安裝與啟動
@@ -50,6 +52,16 @@ python -m venv .venv
 
 Windows 的 Raw Input 需要一般桌面權限；若從受限的沙箱或低權限環境執行，可能收不到
 `WM_INPUT` 或無法寫入 `%LOCALAPPDATA%`。請在日常桌面啟動。
+
+### Windows Hello
+
+- 控制面板從隱藏狀態開啟時（系統匣雙擊、右鍵「開啟控制面板」、第二次啟動，
+  或非 `--background` 啟動），會先顯示 Windows Hello 驗證提示。驗證成功才顯示面板。
+- 面板已經顯示時，再次開啟只會帶到前景，不重複驗證；關閉隱藏後再開需要重新驗證。
+- `--background` 開機常駐在登入時不會要求驗證，因為控制面板沒有被打開。
+- 驗證由 Windows 的系統提示處理，PC Sentinel 不保存生物特徵或驗證結果。
+- 未設定 Windows Hello 或裝置不可用時，面板不會開啟，系統匣會顯示提示。請到
+  Windows 設定 → 帳戶 → 登入選項設定 PIN、指紋或臉部辨識。
 
 ### 可攜式 exe
 
@@ -187,6 +199,8 @@ SQLite 使用 WAL 模式與單一寫入執行緒。`events` 保存事件起訖�
 | `ui_settings.py` | 設定頁與路徑警告確認。 |
 | `autostart.py` | 使用者 Startup 捷徑建立／移除。 |
 | `single_instance.py` | named mutex 與第二次啟動的喚回訊息。 |
+| `windows_hello.py` | Windows Hello 可用性與 UserConsentVerifier 驗證包裝。 |
+| `ui_auth.py` | 控制面板的驗證流程；取消或失敗時不顯示面板。 |
 | `build_windows.py` | PyInstaller 建置 Windows 可攜式版並建立 ZIP。 |
 | `requirements-build.txt` | 建置工具版本。 |
 | `config.py`、`clock.py` | 設定讀寫／時鐘抽象。 |
@@ -200,9 +214,10 @@ SQLite 使用 WAL 模式與單一寫入執行緒。`events` 保存事件起訖�
 .\.venv\Scripts\python.exe -W error -m pytest -q
 ```
 
-目前全套為 **159 passed**。測試使用假時鐘、假輸入、假攝影機與 Qt offscreen，
+目前全套為 **166 passed**。測試使用假時鐘、假輸入、假攝影機與 Qt offscreen，
 不會開啟硬體攝影機，也不會用模擬鍵盤／滑鼠觸發真實事件。涵蓋事件引擎、儲存、
 Raw Input／前景解析、攝影機工作階段、執行期接線、系統匣、控制面板、設定頁、
-刪除確認、快捷鍵、自動啟動與 packaged（frozen）Startup 目標。
+刪除確認、快捷鍵、Windows Hello 驗證流程、自動啟動與 packaged（frozen）Startup
+目標。
 
 `camera_test.py` 會開啟攝影機；請在已解鎖的 Windows 桌面手動執行。
