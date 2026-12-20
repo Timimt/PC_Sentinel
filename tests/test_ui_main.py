@@ -38,6 +38,7 @@ def _make_backend(tmp_path) -> FakeBackend:
             "photo_count": 55,
             "camera_status": "ok",
             "end_reason": "inactive_timeout",
+            "external_device_input": 0,
         },
         {
             "event_id": "evt-2",
@@ -46,6 +47,7 @@ def _make_backend(tmp_path) -> FakeBackend:
             "photo_count": 0,
             "camera_status": "failed",
             "end_reason": None,
+            "external_device_input": 1,
         },
     ]
     _make_image(tmp_path / "Photos" / "sample.png")
@@ -110,11 +112,18 @@ def test_panel_header_counts_and_event_table(qapp, tmp_path):
         assert window.events_table.rowCount() == 2
         headers = [
             window.events_table.horizontalHeaderItem(column).text()
-            for column in range(5)
+            for column in range(6)
         ]
-        assert headers == ["開始時間", "結束時間", "照片數", "攝影機狀態", "結束原因"]
+        assert headers == [
+            "開始時間",
+            "結束時間",
+            "照片數",
+            "攝影機狀態",
+            "結束原因",
+            "外接設備輸入",
+        ]
         row0 = [
-            window.events_table.item(0, column).text() for column in range(5)
+            window.events_table.item(0, column).text() for column in range(6)
         ]
         assert row0 == [
             "2026-12-17 10:00:00",
@@ -122,13 +131,21 @@ def test_panel_header_counts_and_event_table(qapp, tmp_path):
             "55",
             "正常",
             "無輸入逾時",
+            "—",
         ]
         row1 = [
-            window.events_table.item(1, column).text() for column in range(5)
+            window.events_table.item(1, column).text() for column in range(6)
         ]
         assert row1[1] == "—"
         assert row1[3] == "失敗"
         assert row1[4] == "—"
+        assert row1[5] == "有"
+        for column in range(6):
+            cell = window.events_table.item(1, column)
+            assert cell.foreground().color() == QColor(220, 0, 0)
+            assert window.events_table.item(0, column).foreground().style() == (
+                Qt.BrushStyle.NoBrush
+            )
         assert window._selected_event_id is None
         assert window.event_detail_title.text() == "請選擇事件"
         assert window.photos_list.count() == 0

@@ -43,10 +43,12 @@ def _mouse_packet(
     button_flags: int = 0,
     last_x: int = 0,
     last_y: int = 0,
+    device: int = 0,
 ) -> bytes:
     header = RAWINPUTHEADER()
     header.dwType = RIM_TYPEMOUSE
     header.dwSize = ctypes.sizeof(RAWINPUTHEADER) + ctypes.sizeof(RAWMOUSE)
+    header.hDevice = device
     mouse = RAWMOUSE()
     mouse.usFlags = us_flags
     mouse.button_union.buttons.usButtonFlags = button_flags
@@ -55,10 +57,17 @@ def _mouse_packet(
     return bytes(header) + bytes(mouse)
 
 
-def _keyboard_packet(*, flags: int = 0, vkey: int = 0, make_code: int = 0) -> bytes:
+def _keyboard_packet(
+    *,
+    flags: int = 0,
+    vkey: int = 0,
+    make_code: int = 0,
+    device: int = 0,
+) -> bytes:
     header = RAWINPUTHEADER()
     header.dwType = RIM_TYPEKEYBOARD
     header.dwSize = ctypes.sizeof(RAWINPUTHEADER) + ctypes.sizeof(RAWKEYBOARD)
+    header.hDevice = device
     keyboard = RAWKEYBOARD()
     keyboard.MakeCode = make_code
     keyboard.Flags = flags
@@ -154,10 +163,40 @@ def test_combined_mouse_packet_returns_kinds_only():
         RawInputEvent(RawInputKind.MOUSE_CLICK),
         RawInputEvent(RawInputKind.MOUSE_WHEEL),
     ]
-    # RawInputEvent 只有 kind 一個欄位，不帶座標、按鈕或任何按鍵資訊。
-    assert [field.name for field in fields(RawInputEvent)] == ["kind"]
+    # RawInputEvent 只有輸入種類與裝置路徑，不帶座標、按鈕或按鍵資訊。
+    assert [field.name for field in fields(RawInputEvent)] == [
+        "kind",
+        "device_path",
+    ]
     assert "1234" not in repr(events)
     assert "567" not in repr(events)
+
+
+def test_device_path_is_resolved_only_for_device_identity():
+    seen = []
+
+    def resolve(handle):
+        seen.append(handle)
+        return f"device-{handle}"
+
+    mouse_events = parse_raw_input(
+        _mouse_packet(last_x=1, device=41),
+        resolve_device=resolve,
+    )
+    assert mouse_events == [
+        RawInputEvent(RawInputKind.MOUSE_MOVE, "device-41")
+    ]
+    key_events = parse_raw_input(
+        _keyboard_packet(vkey=0x41, device=42),
+        resolve_device=resolve,
+    )
+    assert key_events == [RawInputEvent(RawInputKind.KEY_DOWN, "device-42")]
+    assert seen == [41, 42]
+    # 裝置查詢失敗或沒有 hDevice 時仍回報輸入，只是沒有裝置路徑。
+    assert parse_raw_input(
+        _mouse_packet(last_x=1, device=43),
+        resolve_device=lambda _handle: None,
+    ) == [RawInputEvent(RawInputKind.MOUSE_MOVE)]
 
 
 def test_keyboard_only_key_down_and_vkey_is_not_exposed():

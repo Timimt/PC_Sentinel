@@ -61,6 +61,7 @@ from raw_input import (
     RawInputEvent,
     RawInputKind,
     RawInputWindow,
+    list_raw_input_device_paths,
     run_message_loop,
 )
 from retention import (
@@ -260,6 +261,7 @@ class SentinelRuntime:
         capture_factory: CaptureFactory | None = None,
         enable_win32: bool = True,
         enable_raw_input: bool = True,
+        raw_input_device_provider: Callable[[], frozenset[str]] | None = None,
         on_state_changed: Callable[[SentinelState], None] | None = None,
         on_data_changed: Callable[[], None] | None = None,
         on_notify: Callable[[str, str], None] | None = None,
@@ -274,6 +276,16 @@ class SentinelRuntime:
         self._capture_factory = capture_factory
         self._enable_win32 = enable_win32
         self._enable_raw_input = enable_raw_input
+        if raw_input_device_provider is not None:
+            self._raw_input_device_provider = raw_input_device_provider
+        elif enable_win32 and enable_raw_input:
+            self._raw_input_device_provider = list_raw_input_device_paths
+        else:
+            self._raw_input_device_provider = None
+        self._input_device_baseline: frozenset[str] = frozenset()
+        self._input_device_baseline_available = False
+        self._reported_external_event_id: str | None = None
+        self._reported_external_device_paths: set[str] = set()
         self._on_state_changed = on_state_changed
         self._on_data_changed = on_data_changed
         self._on_notify = on_notify
@@ -581,6 +593,31 @@ class SentinelRuntime:
         if not self._started:
             raise RuntimeError("PC Sentinel 尚未啟動")
 
+    def _capture_input_device_baseline(self) -> None:
+        """在開始哨兵時記住當下的鍵鼠裝置；只用於判斷之後才接入的裝置。"""
+        self._reported_external_event_id = None
+        self._reported_external_device_paths.clear()
+        provider = self._raw_input_device_provider
+        if provider is None:
+            self._input_device_baseline = frozenset()
+            self._input_device_baseline_available = False
+            return
+        try:
+            baseline = frozenset(str(path) for path in provider() if path)
+            self._input_device_baseline_available = True
+        except Exception as exc:
+            logger.warning(
+                "無法讀取開啟前的 Raw Input 裝置清單：%s", type(exc).__name__
+            )
+            baseline = frozenset()
+            self._input_device_baseline_available = False
+        self._input_device_baseline = baseline
+
+    def _is_new_external_device_input(self, event: RawInputEvent) -> bool:
+        return self._input_device_baseline_available and bool(event.device_path) and (
+            event.device_path not in self._input_device_baseline
+        )
+
     # ------------------------------------------------------------------
     # 設定與查詢（Qt 主執行緒）
     # ------------------------------------------------------------------
@@ -697,6 +734,16 @@ class SentinelRuntime:
         self._require_started()
         self._inbox.put(("input", kind))
 
+    def inject_raw_input(
+        self,
+        kind: RawInputKind,
+        *,
+        device_path: str | None = None,
+    ) -> None:
+        """測試用：模擬 Raw Input，可帶入裝置路徑以驗證新外接裝置判斷。"""
+        self._require_started()
+        self._inbox.put(("raw_input", RawInputEvent(kind, device_path)))
+
     def inject_foreground(
         self,
         process_name: str,
@@ -795,12 +842,16 @@ class SentinelRuntime:
             previous_event_id = (
                 previous_event.event_id if previous_event is not None else None
             )
+            raw_input_event: RawInputEvent | None = None
             if tag == "arm":
+                if engine.state is SentinelState.IDLE:
+                    self._capture_input_device_baseline()
                 actions = engine.arm(now)
             elif tag == "stop":
                 actions = engine.stop(now)
             elif tag == "toggle_hotkey":
                 if engine.state is SentinelState.IDLE:
+                    self._capture_input_device_baseline()
                     actions = engine.arm(now)
                 else:
                     actions = engine.stop(now)
@@ -818,6 +869,7 @@ class SentinelRuntime:
             elif tag == "input":
                 actions = engine.handle_input(payload, now)
             elif tag == "raw_input":
+                raw_input_event = payload
                 input_kind = RAW_TO_INPUT_KIND.get(payload.kind)
                 actions = (
                     engine.handle_input(input_kind, now)
@@ -869,6 +921,31 @@ class SentinelRuntime:
                             change.window_title,
                             window_key=change.hwnd,
                             now=now,
+                        )
+                    )
+            if (
+                raw_input_event is not None
+                and current_event is not None
+                and self._is_new_external_device_input(raw_input_event)
+            ):
+                event_id = str(current_event.event_id)
+                if self._reported_external_event_id != event_id:
+                    self._reported_external_event_id = event_id
+                    self._reported_external_device_paths.clear()
+                device_path = str(raw_input_event.device_path)
+                if device_path not in self._reported_external_device_paths:
+                    self._reported_external_device_paths.add(device_path)
+                    device_type = (
+                        "鍵盤"
+                        if raw_input_event.kind is RawInputKind.KEY_DOWN
+                        else "滑鼠"
+                    )
+                    actions.append(
+                        WriteActivity(
+                            event_id=event_id,
+                            timestamp=self.clock.now(),
+                            kind="external_device_input",
+                            detail=f"開啟哨兵後才接入的{device_type}輸入",
                         )
                     )
             self._dispatch_actions(actions)

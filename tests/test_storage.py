@@ -273,6 +273,25 @@ def test_list_events_returns_newest_first(tmp_path):
         storage.close()
 
 
+def test_list_events_flags_external_device_input(tmp_path):
+    storage = Storage(tmp_path / "sentinel.db")
+    try:
+        storage.create_event("evt-external", T0, "Photos/2026-12-16/Event_external")
+        assert storage.list_events()[0]["external_device_input"] == 0
+
+        storage.add_activity(
+            T0,
+            "external_device_input",
+            event_id="evt-external",
+            detail="開啟哨兵後才接入的鍵盤輸入",
+        )
+        events = storage.list_events()
+        assert events[0]["external_device_input"] == 1
+        assert storage.list_events(limit=1, offset=0)[0]["external_device_input"] == 1
+    finally:
+        storage.close()
+
+
 def test_validation_and_foreign_key_errors_do_not_break_writer(tmp_path):
     storage = Storage(tmp_path / "sentinel.db")
     try:

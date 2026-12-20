@@ -8,7 +8,9 @@ from typing import Any
 
 from PySide6.QtCore import QDate, QSignalBlocker, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import (
+    QBrush,
     QCloseEvent,
+    QColor,
     QDesktopServices,
     QIcon,
     QPixmap,
@@ -60,6 +62,7 @@ END_REASON_DISPLAY = {
     "crash_recovered": "異常復原",
     "app_exit": "程式結束",
 }
+EXTERNAL_DEVICE_ROW_COLOR = QColor(220, 0, 0)
 
 
 def format_display_time(value: Any) -> str:
@@ -253,10 +256,22 @@ class MainWindow(QMainWindow):
         event_list_header_layout.addStretch(1)
         left_layout.addWidget(event_list_header)
 
-        self.events_table = QTableWidget(0, 5, left)
+        self.events_table = QTableWidget(0, 6, left)
         self.events_table.setHorizontalHeaderLabels(
-            ["開始時間", "結束時間", "照片數", "攝影機狀態", "結束原因"]
+            [
+                "開始時間",
+                "結束時間",
+                "照片數",
+                "攝影機狀態",
+                "結束原因",
+                "外接設備輸入",
+            ]
         )
+        external_header = self.events_table.horizontalHeaderItem(5)
+        if external_header is not None:
+            external_header.setToolTip(
+                "紅字表示事件期間有開啟哨兵後才接入的鍵盤或滑鼠輸入"
+            )
         self.events_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
@@ -546,6 +561,7 @@ class MainWindow(QMainWindow):
             table.setRowCount(0)
             for row, event in enumerate(self._events):
                 table.insertRow(row)
+                external_input = bool(event.get("external_device_input"))
                 values = [
                     format_display_time(event.get("start_time")),
                     format_display_time(event.get("end_time")),
@@ -556,6 +572,7 @@ class MainWindow(QMainWindow):
                     END_REASON_DISPLAY.get(
                         event.get("end_reason"), str(event.get("end_reason") or "—")
                     ),
+                    "有" if external_input else "—",
                 ]
                 for column, text in enumerate(values):
                     item = QTableWidgetItem(text)
@@ -567,6 +584,12 @@ class MainWindow(QMainWindow):
                         item.setData(
                             Qt.ItemDataRole.UserRole, event.get("event_id")
                         )
+                    if external_input:
+                        item.setForeground(QBrush(EXTERNAL_DEVICE_ROW_COLOR))
+                        if column == 5:
+                            item.setToolTip(
+                                "此事件期間有開啟哨兵後才接入的鍵盤或滑鼠輸入"
+                            )
                     table.setItem(row, column, item)
                 if event.get("event_id") == selected_id:
                     selected_row = row

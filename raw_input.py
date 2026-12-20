@@ -36,6 +36,7 @@ WM_INPUT = 0x00FF
 RID_INPUT = 0x10000003
 RIDEV_REMOVE = 0x00000001
 RIDEV_INPUTSINK = 0x00000100
+RIDI_DEVICENAME = 0x20000007
 
 HID_USAGE_PAGE_GENERIC = 0x01
 HID_USAGE_GENERIC_MOUSE = 0x02
@@ -87,6 +88,13 @@ class RAWINPUTDEVICE(ctypes.Structure):
         ("usUsage", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
         ("hwndTarget", wintypes.HWND),
+    ]
+
+
+class RAWINPUTDEVICELIST(ctypes.Structure):
+    _fields_ = [
+        ("hDevice", wintypes.HANDLE),
+        ("dwType", wintypes.DWORD),
     ]
 
 
@@ -260,6 +268,19 @@ user32.GetRawInputData.argtypes = [
     wintypes.UINT,
 ]
 user32.GetRawInputData.restype = wintypes.UINT
+user32.GetRawInputDeviceList.argtypes = [
+    ctypes.POINTER(RAWINPUTDEVICELIST),
+    ctypes.POINTER(wintypes.UINT),
+    wintypes.UINT,
+]
+user32.GetRawInputDeviceList.restype = wintypes.UINT
+user32.GetRawInputDeviceInfoW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    ctypes.POINTER(wintypes.UINT),
+]
+user32.GetRawInputDeviceInfoW.restype = wintypes.UINT
 
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -279,9 +300,13 @@ class RawInputKind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class RawInputEvent:
-    """只帶輸入種類的事件；不包含按鍵、座標、按鈕或滾輪方向。"""
+    """輸入種類與裝置路徑；不包含按鍵、座標、按鈕或滾輪方向。
+
+    device_path 只用來比對這個裝置是否在開啟哨兵前就已存在。
+    """
 
     kind: RawInputKind
+    device_path: str | None = None
 
 
 def classify_mouse_input(
@@ -305,6 +330,7 @@ def parse_raw_input(
     data: bytes | bytearray | memoryview,
     *,
     suppress_key: Callable[[int, bool], bool] | None = None,
+    resolve_device: Callable[[int], str | None] | None = None,
 ) -> list[RawInputEvent]:
     """解析 GetRawInputData 取得的 RAWINPUT 位元組。
 
@@ -317,6 +343,13 @@ def parse_raw_input(
     if len(raw) < header_size:
         return []
     header = RAWINPUTHEADER.from_buffer_copy(raw)
+    device_handle = int(header.hDevice or 0)
+    device_path: str | None = None
+    if resolve_device is not None and device_handle:
+        try:
+            device_path = resolve_device(device_handle) or None
+        except Exception:
+            device_path = None
 
     if header.dwType == RIM_TYPEMOUSE:
         if len(raw) < header_size + ctypes.sizeof(RAWMOUSE):
@@ -328,7 +361,7 @@ def parse_raw_input(
             int(mouse.lLastX),
             int(mouse.lLastY),
         )
-        return [RawInputEvent(kind) for kind in kinds]
+        return [RawInputEvent(kind, device_path) for kind in kinds]
 
     if header.dwType == RIM_TYPEKEYBOARD:
         if len(raw) < header_size + ctypes.sizeof(RAWKEYBOARD):
@@ -340,7 +373,7 @@ def parse_raw_input(
             return []
         if is_break:
             return []
-        return [RawInputEvent(RawInputKind.KEY_DOWN)]
+        return [RawInputEvent(RawInputKind.KEY_DOWN, device_path)]
 
     # RIM_TYPEHID 或其他裝置不在規格範圍內。
     return []
@@ -441,6 +474,68 @@ def get_registered_raw_input_devices() -> list[tuple[int, int, int, int]]:
     ]
 
 
+def get_raw_input_device_path(device_handle: int) -> str | None:
+    """回傳 Raw Input 裝置的裝置路徑；只用於比對裝置身分。"""
+    if not device_handle:
+        return None
+    size = wintypes.UINT(0)
+    user32.GetRawInputDeviceInfoW(
+        wintypes.HANDLE(device_handle),
+        RIDI_DEVICENAME,
+        None,
+        ctypes.byref(size),
+    )
+    if size.value == 0:
+        return None
+    buffer = ctypes.create_unicode_buffer(size.value)
+    written = wintypes.UINT(len(buffer))
+    result = user32.GetRawInputDeviceInfoW(
+        wintypes.HANDLE(device_handle),
+        RIDI_DEVICENAME,
+        ctypes.cast(buffer, ctypes.c_void_p),
+        ctypes.byref(written),
+    )
+    if result == RAW_INPUT_ERROR:
+        return None
+    return buffer.value or None
+
+
+def list_raw_input_device_paths() -> frozenset[str]:
+    """目前存在的鍵盤／滑鼠 Raw Input 裝置路徑，用於開啟哨兵時的基準。"""
+    count = wintypes.UINT(0)
+    result = user32.GetRawInputDeviceList(
+        None,
+        ctypes.byref(count),
+        ctypes.sizeof(RAWINPUTDEVICELIST),
+    )
+    if result == RAW_INPUT_ERROR:
+        raise OSError(
+            f"GetRawInputDeviceList 查詢數量失敗（錯誤碼 {ctypes.get_last_error()}）"
+        )
+    if count.value == 0:
+        return frozenset()
+
+    devices = (RAWINPUTDEVICELIST * count.value)()
+    capacity = wintypes.UINT(count.value)
+    written = user32.GetRawInputDeviceList(
+        devices,
+        ctypes.byref(capacity),
+        ctypes.sizeof(RAWINPUTDEVICELIST),
+    )
+    if written == RAW_INPUT_ERROR:
+        raise OSError(
+            f"GetRawInputDeviceList 讀取失敗（錯誤碼 {ctypes.get_last_error()}）"
+        )
+    paths: set[str] = set()
+    for device in devices[: min(int(written), int(count.value))]:
+        if int(device.dwType) not in (RIM_TYPEMOUSE, RIM_TYPEKEYBOARD):
+            continue
+        path = get_raw_input_device_path(int(device.hDevice or 0))
+        if path:
+            paths.add(path)
+    return frozenset(paths)
+
+
 # ---------------------------------------------------------------------------
 # 隱藏視窗與訊息迴圈
 # ---------------------------------------------------------------------------
@@ -473,6 +568,7 @@ class RawInputWindow:
         self._wndproc = _WNDPROC(self._window_proc)
         # 不含內容的診斷計數（供 Phase 3 探測程式與後續診斷使用）。
         self._hotkey_filter: RawHotkeyFilter | None = None
+        self._device_path_cache: dict[int, str | None] = {}
         self.message_counts: dict[int, int] = {}
         self.raw_events_emitted = 0
 
@@ -496,6 +592,13 @@ class RawInputWindow:
             "wm_input_messages": self.message_counts.get(WM_INPUT, 0),
             "raw_events_emitted": self.raw_events_emitted,
         }
+
+    def _resolve_device_path(self, device_handle: int) -> str | None:
+        if device_handle in self._device_path_cache:
+            return self._device_path_cache[device_handle]
+        path = get_raw_input_device_path(device_handle)
+        self._device_path_cache[device_handle] = path
+        return path
 
     def _report_error(self, message: str) -> None:
         if self._on_error is not None:
@@ -700,6 +803,7 @@ class RawInputWindow:
         for event in parse_raw_input(
             buffer.raw[:copied],
             suppress_key=suppress_key,
+            resolve_device=self._resolve_device_path,
         ):
             self.raw_events_emitted += 1
             try:

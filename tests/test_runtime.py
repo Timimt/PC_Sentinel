@@ -16,6 +16,7 @@ from event_engine import (
     SentinelState,
 )
 from foreground import ForegroundChange
+from raw_input import RawInputKind
 from runtime import SentinelRuntime
 from storage import Storage
 from tests.helpers import TAIPEI
@@ -381,5 +382,73 @@ def test_runtime_system_event_inbox_wiring(tmp_path, monkeypatch):
         runtime._inbox.put(("toggle_hotkey", None))
         assert _wait_until(lambda: runtime.state is SentinelState.ARMED)
         assert errors == []
+    finally:
+        runtime.shutdown()
+
+
+def test_runtime_flags_input_from_device_added_after_arming(tmp_path, monkeypatch):
+    config_store = ConfigStore(tmp_path / "PC_Sentinel")
+    config = config_store.defaults()
+    monkeypatch.setattr(power_session, "set_keep_awake", lambda _enabled: 1)
+    monkeypatch.setattr(
+        "runtime.current_foreground_change",
+        lambda: ForegroundChange(303, "notepad.exe", "Test Note"),
+    )
+    baseline = {"device-present-at-arm"}
+    runtime = SentinelRuntime(
+        config_store,
+        config,
+        capture_factory=lambda _index, _backend: SlowFakeCapture(),
+        enable_win32=False,
+        raw_input_device_provider=lambda: baseline,
+    )
+    try:
+        runtime.start()
+        storage = runtime._require_storage()
+        runtime.arm()
+        assert _wait_until(lambda: runtime.state is SentinelState.ARMED)
+        time.sleep(1.05)
+
+        # 裝置在開啟前就存在：可以開始事件，但不標記。
+        runtime.inject_raw_input(
+            RawInputKind.MOUSE_MOVE,
+            device_path="device-present-at-arm",
+        )
+        assert _wait_until(lambda: runtime.state is SentinelState.CAPTURING)
+        assert _wait_until(lambda: len(runtime.list_events()) == 1)
+        event_id = runtime.list_events()[0]["event_id"]
+        assert storage.list_activity(kind="external_device_input") == []
+        assert runtime.list_events()[0]["external_device_input"] == 0
+
+        # 開啟後才出現的鍵盤、滑鼠：各記錄一次，同一裝置不重複記錄。
+        runtime.inject_raw_input(
+            RawInputKind.KEY_DOWN,
+            device_path="device-new-keyboard",
+        )
+        assert _wait_until(
+            lambda: len(storage.list_activity(kind="external_device_input")) == 1
+        )
+        runtime.inject_raw_input(
+            RawInputKind.KEY_DOWN,
+            device_path="device-new-keyboard",
+        )
+        runtime.inject_raw_input(
+            RawInputKind.MOUSE_CLICK,
+            device_path="device-new-mouse",
+        )
+        assert _wait_until(
+            lambda: len(storage.list_activity(kind="external_device_input")) == 2
+        )
+        runtime.stop()
+        assert _wait_until(lambda: runtime.state is SentinelState.IDLE)
+
+        activities = storage.list_activity(kind="external_device_input")
+        assert [item["event_id"] for item in activities] == [event_id, event_id]
+        assert [item["detail"] for item in activities] == [
+            "開啟哨兵後才接入的鍵盤輸入",
+            "開啟哨兵後才接入的滑鼠輸入",
+        ]
+        events = runtime.list_events()
+        assert events[0]["external_device_input"] == 1
     finally:
         runtime.shutdown()

@@ -500,18 +500,27 @@ class Storage:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
+        select_sql = """
+            SELECT events.*,
+                EXISTS(
+                    SELECT 1 FROM activity_log
+                    WHERE activity_log.event_id = events.event_id
+                      AND activity_log.kind = 'external_device_input'
+                ) AS external_device_input
+            FROM events
+        """
+
         def job(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             if limit is None:
                 cursor = conn.execute(
-                    "SELECT * FROM events ORDER BY start_time DESC, event_id DESC"
+                    select_sql
+                    + " ORDER BY events.start_time DESC, events.event_id DESC"
                 )
             else:
                 cursor = conn.execute(
-                    """
-                    SELECT * FROM events
-                    ORDER BY start_time DESC, event_id DESC
-                    LIMIT ? OFFSET ?
-                    """,
+                    select_sql
+                    + " ORDER BY events.start_time DESC, events.event_id DESC"
+                    " LIMIT ? OFFSET ?",
                     (int(limit), int(offset)),
                 )
             return self._rows(cursor)
